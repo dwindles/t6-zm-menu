@@ -31,11 +31,12 @@ Run one or the other, not both.
 
 ## Tabs
 
-player · weapon · perk · powerup · zombie · teleport · troll · aimbot · stats · round · visual · easter egg · online players
+player · weapon · perk · powerup · zombie · teleport · troll · aimbot · stats · round · visual · online players
 
 ## Notes
 
-- Wonder weapons only work on their own maps (staffs = Origins, etc). Wrong map = nothing happens.
+- Only the match host gets the menu.
+- Weapons, perks and powerups the map does not have say "not on this map".
 - `fullbright` needs cheats enabled.
 - Launching zombies kills them — living ones are stuck to the nav mesh.
 
