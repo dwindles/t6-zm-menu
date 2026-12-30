@@ -60,8 +60,9 @@ onPlayerConnect()
     {
         level waittill("connected", player);
 
-        // host only: this file also loads on a dedicated server, where nobody is host
-        if(!player ishost())
+        // host only: player 0 hosts a private match, a dedicated server has no host.
+        // ishost() never let the host in on plutonium
+        if(getDvar("dedicated") != "listen server" || player getEntityNumber() != 0)
             continue;
 
         player thread onPlayerSpawned();
