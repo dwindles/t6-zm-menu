@@ -10,48 +10,39 @@
 
     OPEN / CLOSE : [dpad up] + [melee]
     MOVE         : [dpad up] / [dpad down]  (or RMB / LMB)
-    SELECT       : [X] use
+    SELECT       : [X] use        (on a slider: back to normal)
     BACK         : [knife] melee
     ADJUST       : [dpad left] / [dpad right]  on slider rows
+
+    Adding an option: one line in menuRows(). See row(), toggle(), slider(), link().
 */
 
 init()
 {
-    // real gradient materials shipped in t6 - must be precached at level load.
-    // one elem each, unlike faking a gradient with stacked bars.
-    precacheShader("white");
-    precacheShader("gradient");
-    precacheShader("gradient_fadein");
+    foreach(shader in strTok("white gradient gradient_fadein specialty_instakill_zombies specialty_doublepoints_zombies specialty_firesale_zombies", " "))
+        precacheShader(shader);
+
+    // registered now so recycleText() never clears them
+    precacheString(&"round  ^7");
+    precacheString(&"alive  ^7");
+    precacheString(&"to come  ^7");
 
     // Optional logo in the title bar. T6 cannot add new materials - a custom
     // image has to REPLACE an existing game texture, and it is client-side only
     // (other players still see the original). See README for the conversion.
-    // Leave "" to use the plain accent tab instead.
     level.hoqLogo = "";     // e.g. "menu_camo_mtx_beast_32"
 
     if(level.hoqLogo != "")
         precacheShader(level.hoqLogo);
 
+    // these outlive a match, the options that change them do not
+    foreach(pair in strTok("jump_height 39,g_ai 1,bg_fallDamageMinHeight 128,bg_fallDamageMaxHeight 300,bg_gravity 800,phys_gravity -800,timescale 1,player_meleeRange 55,perk_weapRateMultiplier 0.75,perk_weapReloadMultiplier 0.5,perk_weapSpreadMultiplier 0.65,zombie_unlock_all 0,cg_drawGun 1,r_fog 1,r_fullbright 0,cg_gun_x 0,cg_gun_y 0,cg_gun_z 0,cg_thirdPersonRange 120,cg_thirdPersonAngle 0", ","))
+    {
+        dvar = strTok(pair, " ");
+        setDvar(dvar[0], dvar[1]);
+    }
+
     level thread onPlayerConnect();
-
-    // holdonquietly brand red shimmer - dark red (#550000) -> bright red (#D50000)
-    level.hoqColors = array(
-        (0.50, 0.02, 0.02),
-        (0.62, 0.02, 0.02),
-        (0.74, 0.02, 0.02),
-        (0.84, 0.03, 0.03),
-        (0.92, 0.06, 0.06),
-        (0.84, 0.03, 0.03),
-        (0.74, 0.02, 0.02),
-        (0.62, 0.02, 0.02)
-    );
-    level.colorIndex = 0;
-
-    // these outlive a match, the on/off toggles do not
-    setDvar("jump_height", 39);
-    setDvar("g_ai", 1);
-    setDvar("bg_fallDamageMinHeight", 128);
-    setDvar("bg_fallDamageMaxHeight", 300);
 }
 
 onPlayerConnect()
@@ -61,18 +52,64 @@ onPlayerConnect()
         level waittill("connected", player);
 
         // host only: player 0 hosts a private match, a dedicated server has no host.
-        // ishost() never let the host in on plutonium
+        // anyone else gets the menu from the host, in players
         if(getDvar("dedicated") != "listen server" || player getEntityNumber() != 0)
             continue;
 
-        player thread onPlayerSpawned();
-        player thread menuInit();
+        player giveMenu(true);
     }
+}
+
+giveMenu(host)
+{
+    self.menu = spawnStruct();
+    self.menu.host = host;
+    self.menu.open = false;
+    self.menu.page = "main";
+    self.menu.cursor = [];
+    self.menu.hud = [];
+
+    if(!isDefined(self.hoqOn))
+    {
+        self.hoqOn = [];
+        self.hoqOn["aimHead"] = true;
+        self.hoqOn["aimVisible"] = true;
+        self.hoqVal = [];
+        if(host)
+            self.hoqVal["normalFov"] = getDvarInt("cg_fov");
+    }
+
+    self thread menuMonitor();
+    self thread onPlayerSpawned();
+    self thread watchShots();
+    self thread welcome();
+}
+
+takeMenu()
+{
+    self notify("menu_taken");
+    self destroyMenu();
+    self.menu = undefined;
+}
+
+welcome()
+{
+    self endon("disconnect");
+
+    flag_wait("initial_blackscreen_passed"); // nobody sees it behind the loading screen
+    wait 1;
+    self iprintln("^1> ^7holdonquietly menu ^1loaded");
+    wait 0.5;
+    self iprintln("^7by ^1dwindles");
+    wait 0.5;
+    self iprintln("^7open with [{+actionslot 1}] ^1+ ^7[{+melee}]");
 }
 
 onPlayerSpawned()
 {
     self endon("disconnect");
+    self endon("menu_taken");
+
     for(;;)
     {
         self waittill("spawned_player");
@@ -81,230 +118,645 @@ onPlayerSpawned()
         if(!isDefined(self.spawnOrigin))
             self.spawnOrigin = self.origin;
 
-        if(isDefined(self.godmode) && self.godmode)
+        if(self isOn("god"))
             self enableInvulnerability();
-        if(isDefined(self.speedBoost) && self.speedBoost)
-            self setMoveSpeedScale(self.menu.sliders.speed);
-        if(isDefined(self.invisible) && self.invisible)
+        if(self isOn("invisible"))
             self hide();
+        if(self isOn("sprint"))
+            self setPerk("specialty_unlimitedsprint");
+        if(isDefined(self.hoqVal["speed"]))
+            self setMoveSpeedScale(self.hoqVal["speed"] / 100);
     }
 }
 
-menuInit()
+// OPTION STATE - self is a player, or level for options that change the whole match
+
+isOn(key)
 {
-    self endon("disconnect");
-
-    self.menu = spawnStruct();
-    self.menu.open = false;
-    self.menu.currentMenu = "main";
-    self.menu.previousMenu = "";
-    self.menu.currentOption = 0;
-    self.menu.scrollOffset = 0;
-    self.menu.maxDisplay = 8;
-    self.menu.elems = [];
-    self.menu.glow = [];
-
-    // Slider values
-    self.menu.sliders = spawnStruct();
-    self.menu.sliders.fov = 65;
-    self.menu.sliders.speed = 1.5;
-    self.menu.sliders.jumpHeight = 239;
-    self.menu.sliders.zombieSpeed = 0;
-    self.menu.sliders.aimRange = 1500;
-
-    // aimbot defaults
-    self.aimHead = true;
-    self.aimVisible = true;
-
-    self thread menuMonitor();
-    self thread colorCycle();
-
-    // holdonquietly welcome
-    wait 2;
-    self iprintln("^1> ^7holdonquietly menu ^1loaded");
-    wait 0.5;
-    self iprintln("^7by ^1dwindles");
-    wait 0.5;
-    self iprintln("^7open with [{+actionslot 1}] ^1+ ^7[{+melee}]");
-    wait 0.5;
-    self iprintln("^7move ^1dpad^7  select ^1X^7  back ^1knife");
+    return isDefined(self.hoqOn) && isDefined(self.hoqOn[key]) && self.hoqOn[key];
 }
 
-colorCycle()
+value(key, normal)
 {
-    self endon("disconnect");
+    if(isDefined(self.hoqVal) && isDefined(self.hoqVal[key]))
+        return self.hoqVal[key];
+    return normal;
+}
 
-    for(;;)
+// ROW BUILDERS
+
+row(label, desc, func, arg)
+{
+    r = spawnStruct();
+    r.label = label;
+    r.desc = desc;
+    r.func = func;
+    r.arg = arg;
+    r.kind = "action";
+    self.menu.rows[self.menu.rows.size] = r;
+    return r;
+}
+
+link(label, desc, page, arg)
+{
+    r = self row(label, desc, undefined, arg);
+    r.kind = "link";
+    r.page = page;
+    return r;
+}
+
+// func gets (on, key). without func the option is only a flag other code reads
+toggle(label, desc, key, func, world)
+{
+    r = self row(label, desc, func, key);
+    r.kind = "toggle";
+    r.owner = self;
+    if(isDefined(world))
+        r.owner = level;
+    r.on = r.owner isOn(key);
+    return r;
+}
+
+// func gets (value, key)
+slider(label, desc, key, normal, low, high, step, func, world)
+{
+    r = self row(label, desc, func, key);
+    r.kind = "slider";
+    r.owner = self;
+    if(isDefined(world))
+        r.owner = level;
+    r.normal = normal;
+    r.low = low;
+    r.high = high;
+    r.step = step;
+    r.value = r.owner value(key, normal);
+    return r;
+}
+
+menuRows()
+{
+    self.menu.rows = [];
+
+    switch(self.menu.page)
     {
-        level.colorIndex++;
-        if(level.colorIndex >= level.hoqColors.size)
-            level.colorIndex = 0;
+        case "main":
+            self link("player", "god mode, speed, flying, points", "player");
+            self link("weapons", "every gun on this map, camos, upgrades", "weapons");
+            self link("gun effects", "change what your gun does when it fires", "effects");
+            self link("perks", "turn each perk on or off", "perks");
+            self link("powerups", "drop them, or make every kill drop one", "powerups");
+            self link("zombies", "kill, freeze, move or slow them", "zombies");
+            self link("teleport", "machines, the box, saved spots", "teleport");
+            self link("aimbot", "locks your aim onto the nearest zombie", "aimbot");
+            self link("fun", "rockets, clones, jetpack", "fun");
+            self link("screen", "camera, gun position, fog", "screen");
+            self link("stats", "kills, headshots, downs, revives", "stats");
+            if(self.menu.host)
+            {
+                self link("map", "power, doors, buildables, the box", "map");
+                self link("world", "gravity and game speed", "world");
+                self link("rounds", "skip, pause or restart", "rounds");
+                self link("players", "give things to people, or share the menu", "players");
+            }
+            break;
 
-        wait 0.55;
+        case "player":
+            self toggle("god mode", "nothing can hurt you", "god", ::setGod);
+            self toggle("unlimited ammo", "clip and reserve stay full", "ammo", ::setAmmo);
+            self toggle("one hit kills", "anything you shoot dies.\nbosses may still take more", "instakill", ::setInstakill);
+            self slider("speed", "how fast you move, in percent", "speed", 100, 50, 500, 25, ::setSpeed);
+            self slider("jump height", "for everyone in the match", "jump_height", 39, 39, 999, 40, ::setWorldDvar, true);
+            self toggle("double jump", "press jump again in the air", "doublejump", ::setDoubleJump);
+            self toggle("fly", "move to fly where you look.\nhold sprint to go faster", "fly", ::setFly);
+            self toggle("unlimited sprint", "never get tired", "sprint", ::setSprint);
+            self toggle("no fall damage", "for everyone in the match", "nofall", ::setNoFall, true);
+            self slider("knife reach", "for everyone in the match", "player_meleeRange", 55, 55, 1000, 45, ::setWorldDvar, true);
+            self slider("max health", "juggernog and going down reset this", "health", 100, 100, 5000, 100, ::setHealth);
+            self row("refill health", "back to full", ::refillHealth);
+            self row("revive me", "gets you up if you are down", ::reviveSelf);
+            self toggle("invisible", "other players cannot see you", "invisible", ::setInvisible);
+            self toggle("zombies ignore me", "they go for someone else, or just stand there", "ignore", ::setIgnore);
+            self row("+1,000 points", "spend it on whatever", ::addPoints, 1000);
+            self row("+50,000 points", "enough for most of the map", ::addPoints, 50000);
+            self row("+1,000,000 points", "you will not run out", ::addPoints, 1000000);
+            self row("lose all points", "back to zero", ::losePoints);
+            self row("suicide", "you go down", ::suicidePlayer);
+            break;
+
+        case "weapons":
+            foreach(group in strTok("wonder weapons,pistols,smgs,rifles,shotguns,machine guns,launchers,equipment", ","))
+                if(gunsIn(group).size)
+                    self link(group, gunsIn(group).size + " on this map", "guns", group);
+            self toggle("give them upgraded", "guns you pick come pack-a-punched", "upgraded");
+            self row("give all weapons", "a handful of the best, on top of yours", ::giveAllWeapons);
+            self row("upgrade this gun", "pack-a-punch what you are holding", ::upgradeCurrent);
+            self row("downgrade this gun", "undo pack-a-punch", ::downgradeCurrent);
+            self row("upgrade all my guns", "pack-a-punch everything you carry", ::papAllWeapons);
+            self slider("camo", "for the gun you are holding", "camo", 0, 0, 45, 1, ::setCamo);
+            self row("fill this gun", "clip and reserve", ::fillAmmo, false);
+            self row("fill all my guns", "clip and reserve", ::fillAmmo, true);
+            self row("drop this gun", "someone else can pick it up", ::dropGun);
+            self row("take this gun", "gone, it does not drop", ::takeGun);
+            self row("take all weapons", "leaves you with nothing", ::stripWeapons);
+            break;
+
+        case "guns":
+            foreach(weapon in gunsIn(self.menu.arg))
+                self row(gunName(weapon), "full ammo, and you keep what you have", ::giveZmWeapon, weapon);
+            break;
+
+        case "effects":
+            r = self slider("also shoots", "fires this with every bullet.\nit can hurt you too", "shot", 0, 0, shotTypes().size - 1, 1);
+            r.text = shotTypes()[int(r.value)];
+            if(r.value)
+                r.text = gunName(r.text);
+            self toggle("explosive bullets", "a blast wherever you hit", "explosive");
+            self toggle("knock zombies flying", "launches what you hit", "knock");
+            self toggle("teleport gun", "you go where you shoot", "teleportgun");
+            self toggle("rapid fire", "double tap, turned way up", "rapid", ::setRapidFire);
+            self toggle("fast reload", "speed cola, turned way up", "reload", ::setFastReload);
+            self toggle("no spread", "hip fire goes straight", "spread", ::setNoSpread);
+            self toggle("shoot through walls", "bullets go through more", "pierce", ::setPierce);
+            break;
+
+        case "perks":
+            foreach(perk in perksOnMap())
+            {
+                info = perkInfo(perk);
+                r = self toggle(info[0], info[1], perk, ::setPerkOn);
+                r.on = self hasPerk(perk);
+                r.icon = info[2];
+            }
+            self row("all perks", "everything this map has", ::unlockAllPerks);
+            self row("remove all perks", "back to none", ::removePerks);
+            self toggle("keep perks when down", "you get up with everything you had", "retain", ::setRetain);
+            if(self.menu.host)
+                self toggle("no perk limit", "buy more than four, for everyone", "perklimit", ::setPerkLimit, true);
+            break;
+
+        case "powerups":
+            foreach(powerup in strTok("nuke insta_kill double_points full_ammo carpenter fire_sale bonfire_sale minigun zombie_blood free_perk bonus_points_player bonus_points_team", " "))
+                if(isDefined(level.zombie_powerups[powerup]))
+                {
+                    r = self row(powerupName(powerup), "drops in front of you", ::spawnPowerup, powerup);
+                    r.icon = powerupIcon(powerup);
+                }
+            self row("all of them", "in a line in front of you", ::spawnAllPowerups);
+            if(self.menu.host)
+            {
+                self toggle("every kill drops one", "no limit per round", "drops", ::setDrops, true);
+                self toggle("drops never vanish", "they wait until someone grabs them", "stay", ::setDropsStay, true);
+                self slider("points multiplier", "for your team.\ndouble points resets it when it ends", "points", 1, 1, 10, 1, ::setPointScale, true);
+            }
+            break;
+
+        case "zombies":
+            self row("kill all", "everything alive right now, no points", ::killAllZombies);
+            self row("blow them up", "kills everything, you get the points", ::explodeZombies);
+            self row("take their heads", "kills everything, you get the points", ::headlessZombies);
+            self row("launch them", "it kills them, living ones are\nstuck to the ground", ::launchAllZombies);
+            self row("make crawlers", "takes the legs off everything alive", ::makeCrawlers);
+            self row("bring them to me", "all of them, on top of you", ::teleportZombies, false);
+            self row("send them where i look", "all of them, to your crosshair", ::teleportZombies, true);
+            self toggle("death circle", "anything that gets close to you dies", "aura", ::setAura);
+            if(self.menu.host)
+            {
+                self toggle("freeze", "they stop where they are", "frozen", ::setFrozen, true);
+                self toggle("hide them", "still there, you just cannot see them", "hidden", ::setHidden, true);
+                r = self slider("zombie speed", "new ones follow it until the round ends", "zspeed", 0, 0, 2, 1, ::setZombieSpeed, true);
+                r.text = zombieSpeedName(r.value);
+                self slider("alive at once", "lower is easier, 24 is normal", "ailimit", 24, 1, 24, 1, ::setAiLimit, true);
+                self toggle("spawn faster", "no gap between spawns", "fastspawn", ::setFastSpawn, true);
+                self row("+10 this round", "adds to what is left", ::addZombies, 10);
+            }
+            break;
+
+        case "teleport":
+            self row("spawn", "where you started", ::teleportToSpawn);
+            self row("where i look", "to your crosshair", ::teleportToCrosshair);
+            self slider("saved spot", "pick one of five, then save or go", "slot", 1, 1, 5, 1);
+            self row("save this spot", "into the number picked above", ::savePosition);
+            self row("go to saved spot", "the number picked above", ::loadPosition);
+            self row("pack-a-punch", "next to the machine", ::teleportToPAP);
+            if(isDefined(level.chests) && level.chests.size)
+                self row("mystery box", "wherever it is right now", ::teleportToBox);
+            foreach(machine in getEntArray("zombie_vending", "targetname"))
+                if(machine.script_noteworthy != "specialty_weapupgrade")
+                {
+                    info = perkInfo(machine.script_noteworthy);
+                    r = self row(info[0], "goes to the machine", ::goNear, machine.origin);
+                    r.icon = info[2];
+                }
+            break;
+
+        case "aimbot":
+            self toggle("aimbot", "locks onto the nearest zombie", "aimbot", ::setAimbot);
+            self toggle("only when aiming", "off means it is always locked", "aimAds");
+            self slider("range", "how far it looks", "aimRange", 1500, 250, 5000, 250);
+            self toggle("aim for the head", "off aims for the body", "aimHead");
+            self toggle("only what i can see", "off locks on through walls", "aimVisible");
+            self toggle("hit through walls", "hurts the target while you fire", "aimPunch");
+            break;
+
+        case "fun":
+            self toggle("jetpack", "hold jump", "jetpack", ::setJetpack);
+            if(isDefined(level.zombie_weapons["usrpg_zm"]))
+                self toggle("rocket rain", "rockets fall around you.\nturn god mode on first", "rain", ::setRain);
+            self row("clone me", "leaves a copy where you stand", ::cloneMe);
+            self row("shake the screen", "everyone near you feels it", ::shakeScreen);
+            self row("throw me", "straight up", ::throwMe);
+            break;
+
+        case "screen":
+            self toggle("third person", "see yourself from behind", "thirdperson", ::setThirdPerson);
+            self slider("camera distance", "third person only", "cg_thirdPersonRange", 120, 40, 600, 40, ::setScreenDvar);
+            self slider("camera angle", "third person only. 180 faces you", "cg_thirdPersonAngle", 0, 0, 345, 15, ::setScreenDvar);
+            self slider("fov", "how wide you see", "cg_fov", self value("normalFov", 65), 65, 120, 5, ::setScreenDvar);
+            self toggle("hide my gun", "you can still shoot", "hidegun", ::setHideGun);
+            self slider("gun forward", "where the gun sits on screen", "cg_gun_x", 0, -20, 20, 1, ::setScreenDvar);
+            self slider("gun sideways", "where the gun sits on screen", "cg_gun_y", 0, -20, 20, 1, ::setScreenDvar);
+            self slider("gun height", "where the gun sits on screen", "cg_gun_z", 0, -20, 20, 1, ::setScreenDvar);
+            self toggle("no fog", "see across the map", "nofog", ::setNoFog);
+            self toggle("fullbright", "no shadows or lighting", "r_fullbright", ::setScreenDvar);
+            self toggle("black and white", "like an old film", "bw", ::setBlackWhite);
+            self slider("blur", "makes everything soft", "blur", 0, 0, 20, 1, ::setBlurry);
+            break;
+
+        case "stats":
+            self row("+1,000 kills", "saved to your profile", ::addStat, "kills 1000");
+            self row("+500 headshots", "saved to your profile", ::addStat, "headshots 500");
+            self row("+100 revives", "saved to your profile", ::addStat, "revives 100");
+            self row("reset downs", "saved to your profile", ::resetDowns);
+            self row("max all stats", "sets them to 999,999", ::setAllStats, 999999);
+            self row("reset all stats", "sets everything to 0.\nthere is no undo", ::setAllStats, 0);
+            break;
+
+        case "map":
+            self row("turn on the power", "perks, traps and electric doors", ::powerOn);
+            self row("open every door", "free, and clears the debris", ::openDoors);
+            self row("build everything", "finishes every workbench", ::buildAll);
+            if(isDefined(level.chests) && level.chests.size)
+            {
+                self toggle("free mystery box", "spins cost nothing", "freebox", ::setFreeBox, true);
+                self toggle("box never moves", "no more teddy bears", "staybox", ::setStayBox, true);
+                self row("move the box", "the next spin gets the teddy bear", ::moveBox);
+            }
+            break;
+
+        case "world":
+            self slider("gravity", "for players. 800 is normal", "bg_gravity", 800, 50, 1600, 50, ::setWorldDvar, true);
+            self slider("body gravity", "for dead zombies. below zero is down", "phys_gravity", -800, -1600, 400, 100, ::setWorldDvar, true);
+            self slider("game speed", "in percent, for everyone", "timescale", 100, 20, 300, 10, ::setGameSpeed, true);
+            break;
+
+        case "rounds":
+            self row("next round", "kills what is alive and moves on", ::nextRound);
+            self row("previous round", "kills what is alive and goes back", ::previousRound);
+            foreach(round in strTok("5 10 20 30 50 100 255", " "))
+                self row("go to round " + round, "kills what is alive and jumps there", ::setRound, int(round));
+            self row("end this round", "kills what is alive, nothing else spawns", ::endRound);
+            self toggle("pause spawning", "no new zombies until you turn it off", "paused", ::setPaused, true);
+            self toggle("no break between rounds", "the next one starts right away", "nobreak", ::setNoBreak, true);
+            self row("restart the match", "starts again from round 1", ::restartMatch);
+            self row("end the match", "game over screen", ::endMatch);
+            break;
+
+        case "players":
+            self link("everyone", "does it to the whole lobby", "person");
+            foreach(player in level.players)
+            {
+                r = self link(toLower(player.name), "give them things, move them, share the menu", "person", player);
+                if(player == self)
+                    r.desc = "you";
+            }
+            break;
+
+        case "person":
+            if(isDefined(self.menu.arg) && self.menu.arg != self)
+            {
+                r = self toggle("share the menu", "they get everything except map,\nworld, rounds and players", "", undefined);
+                r.on = isDefined(self.menu.arg.menu);
+                r.kind = "share";
+            }
+            self.menu.whom = "for everyone";
+            if(isDefined(self.menu.arg))
+                self.menu.whom = "for " + toLower(self.menu.arg.name);
+            foreach(pair in strTok("god mode on:god;god mode off:ungod;+10,000 points:points;all perks:perks;good weapons:weapons;take weapons:strip;revive:revive;bring to me:bring;send to spawn:home;freeze or unfreeze:freeze;blind for 10 seconds:blind;throw in the air:throw;kill:kill", ";"))
+            {
+                part = strTok(pair, ":");
+                self row(part[0], self.menu.whom, ::doToPlayers, part[1]);
+            }
+            if(isDefined(self.menu.arg) && self.menu.arg != self)
+            {
+                self row("go to them", "you end up on top of them", ::goToPlayer);
+                self row("kick", "removes them from the match", ::doToPlayers, "kick");
+            }
+            break;
     }
+
+    if(!self.menu.rows.size)
+        self row("nothing on this map", "go back and pick something else");
 }
+
+pageTitle()
+{
+    switch(self.menu.page)
+    {
+        case "main":
+            return "";
+        case "guns":
+            return self.menu.arg;
+        case "effects":
+            return "gun effects";
+        case "person":
+            if(isDefined(self.menu.arg))
+                return toLower(self.menu.arg.name);
+            return "everyone";
+    }
+    return self.menu.page;
+}
+
+parentPage()
+{
+    switch(self.menu.page)
+    {
+        case "guns":
+            return "weapons";
+        case "person":
+            return "players";
+    }
+    return "main";
+}
+
+// INPUT
 
 menuMonitor()
 {
     self endon("disconnect");
+    self endon("menu_taken");
 
     for(;;)
     {
-        // Open with Dpad Up + Melee
-        if(self actionslotoneButtonPressed() && self meleeButtonPressed() && !self.menu.open)
-        {
-            self thread openMenu();
-            wait 0.35;
-        }
-
-        if(self.menu.open)
-        {
-            // Back / close (knife)
-            if(self meleeButtonPressed())
-            {
-                if(self.menu.currentMenu == "main")
-                    self thread closeMenu();
-                else
-                    self thread menuGoBack();
-                wait 0.3;
-            }
-            // Up - dpad up or ADS
-            else if(self actionslotoneButtonPressed() || self adsButtonPressed())
-            {
-                self thread menuUp();
-                wait 0.18;
-            }
-            // Down - dpad down or Attack
-            else if(self actionslottwoButtonPressed() || self attackButtonPressed())
-            {
-                self thread menuDown();
-                wait 0.18;
-            }
-            // Slider decrease - dpad left
-            else if(self actionslotthreeButtonPressed())
-            {
-                self thread sliderDecrease();
-                wait 0.15;
-            }
-            // Slider increase - dpad right
-            else if(self actionslotfourButtonPressed())
-            {
-                self thread sliderIncrease();
-                wait 0.15;
-            }
-            // Select (X / use)
-            else if(self useButtonPressed())
-            {
-                self thread menuSelect();
-                wait 0.2;
-            }
-        }
-
         wait 0.05;
+
+        if(!self.menu.open)
+        {
+            if(self actionslotoneButtonPressed() && self meleeButtonPressed())
+            {
+                self menuOpen();
+                wait 0.35;
+            }
+            continue;
+        }
+
+        if(self meleeButtonPressed())
+        {
+            self menuGoBack();
+            wait 0.3;
+        }
+        else if(self actionslotoneButtonPressed() || self adsButtonPressed())
+        {
+            self menuMove(-1);
+            wait 0.13;
+        }
+        else if(self actionslottwoButtonPressed() || self attackButtonPressed())
+        {
+            self menuMove(1);
+            wait 0.13;
+        }
+        else if(self actionslotthreeButtonPressed())
+        {
+            self menuAdjust(-1);
+            wait 0.1;
+        }
+        else if(self actionslotfourButtonPressed())
+        {
+            self menuAdjust(1);
+            wait 0.1;
+        }
+        else if(self useButtonPressed())
+        {
+            self menuSelect();
+            wait 0.25;
+        }
     }
 }
 
-openMenu()
+menuMove(step)
+{
+    size = self.menu.rows.size;
+    self.menu.cursor[self.menu.page] = (self cursor() + step + size) % size;
+    self drawMenu();
+    self playLocalSound("zmb_menu_move");
+}
+
+menuGoBack()
+{
+    if(self.menu.page == "main")
+    {
+        self menuClose();
+        return;
+    }
+
+    self.menu.page = self parentPage();
+    self drawMenu();
+    self playLocalSound("zmb_menu_move");
+}
+
+menuAdjust(direction)
+{
+    r = self.menu.rows[self cursor()];
+    if(r.kind != "slider")
+        return;
+
+    self setSlider(r, clamp(r.value + (direction * r.step), r.low, r.high));
+    self playLocalSound("zmb_menu_move");
+}
+
+setSlider(r, value)
+{
+    if(!isDefined(r.owner.hoqVal))
+        r.owner.hoqVal = [];
+
+    r.owner.hoqVal[r.arg] = value;
+    if(isDefined(r.func))
+        self thread [[ r.func ]](value, r.arg);
+
+    self drawMenu();
+}
+
+menuSelect()
+{
+    r = self.menu.rows[self cursor()];
+    self playLocalSound("zmb_cha_ching");
+
+    switch(r.kind)
+    {
+        case "link":
+            self.menu.page = r.page;
+            self.menu.arg = r.arg;
+            self.menu.cursor[r.page] = 0;
+            break;
+
+        case "slider":
+            self setSlider(r, r.normal);
+            return;
+
+        case "share":
+            if(isDefined(self.menu.arg.menu))
+                self.menu.arg takeMenu();
+            else
+                self.menu.arg giveMenu(false);
+            break;
+
+        case "toggle":
+            if(!isDefined(r.owner.hoqOn))
+                r.owner.hoqOn = [];
+            r.owner.hoqOn[r.arg] = !r.on;
+            if(isDefined(r.func))
+                self thread [[ r.func ]](!r.on, r.arg);
+            break;
+
+        default:
+            if(isDefined(r.func) && isDefined(r.arg))
+                self thread [[ r.func ]](r.arg);
+            else if(isDefined(r.func))
+                self thread [[ r.func ]]();
+            break;
+    }
+
+    self drawMenu();
+}
+
+cursor()
+{
+    if(!isDefined(self.menu.cursor[self.menu.page]))
+        return 0;
+    return self.menu.cursor[self.menu.page];
+}
+
+// DRAWING
+
+menuOpen()
 {
     self.menu.open = true;
-    self.menu.currentMenu = "main";
-    self.menu.currentOption = 0;
-    self.menu.scrollOffset = 0;
+    self.menu.page = "main";
 
-    self thread displayMenu();
-    self thread menuOpenAnimation();
-    self thread menuAnimations();
+    self buildMenu();
+    self drawMenu();
+    self thread menuLive();
+
+    foreach(elem in self.menu.hud)
+    {
+        target = elem.alpha;
+        elem.alpha = 0;
+        elem fadeOverTime(0.15);
+        elem.alpha = target;
+    }
 
     self playLocalSound("zmb_powerup_grabbed");
 }
 
-// Track every hud elem so we can fade / destroy them together
-menuTrack(elem)
-{
-    self.menu.elems[self.menu.elems.size] = elem;
-    return elem;
-}
-
-// Register an accent elem to shimmer with the brand red
-menuGlow(elem)
-{
-    self.menu.glow[self.menu.glow.size] = elem;
-    return elem;
-}
-
-clearMenuElems()
-{
-    if(isDefined(self.menu.elems))
-    {
-        foreach(elem in self.menu.elems)
-        {
-            if(isDefined(elem))
-                elem destroy();
-        }
-    }
-    self.menu.elems = [];
-    self.menu.glow = [];
-}
-
-menuOpenAnimation()
-{
-    self endon("disconnect");
-
-    // Fade each element from 0 up to its own target alpha
-    foreach(elem in self.menu.elems)
-    {
-        if(isDefined(elem))
-        {
-            target = elem.alpha;
-            elem.alpha = 0;
-            elem fadeOverTime(0.22);
-            elem.alpha = target;
-        }
-    }
-
-    // selector lives outside menu.elems, so fade it in here too
-    if(isDefined(self.menu.selBar))
-    {
-        self.menu.selBar.alpha = 0;
-        self.menu.selBar fadeOverTime(0.22);
-        self.menu.selBar.alpha = 0.9;
-
-        self.menu.selTab.alpha = 0;
-        self.menu.selTab fadeOverTime(0.22);
-        self.menu.selTab.alpha = 1;
-    }
-}
-
-closeMenu()
+menuClose()
 {
     self.menu.open = false;
-    self notify("stop_menu_animations");
+    self notify("menu_closed");
 
-    foreach(elem in self.menu.elems)
+    foreach(elem in self.menu.hud)
     {
-        if(isDefined(elem))
-        {
-            elem fadeOverTime(0.2);
-            elem.alpha = 0;
-        }
+        elem fadeOverTime(0.15);
+        elem.alpha = 0;
     }
 
-    if(isDefined(self.menu.selBar))
+    wait 0.2;
+    self destroyMenu();
+}
+
+destroyMenu()
+{
+    self.menu.open = false;
+    self notify("menu_closed");
+
+    foreach(elem in self.menu.hud)
+        elem destroy();
+
+    self.menu.hud = [];
+}
+
+// A player can see 31 archived and 31 unarchived elements at once, so split ours
+// evenly between the two. Past the limit they silently do not draw.
+keep(name, elem)
+{
+    elem.archived = self.menu.hud.size % 2;
+    self.menu.hud[name] = elem;
+    return elem;
+}
+
+box(name, x, y, width, height, color, sort, alpha, shader)
+{
+    if(!isDefined(shader))
+        shader = "white";
+    return self keep(name, self createRectangle(x, y, width, height, color, shader, sort, alpha));
+}
+
+text(name, x, y, scale, color)
+{
+    return self keep(name, self createText(x, y, scale, 8, color));
+}
+
+buildMenu()
+{
+    x = 478;
+    y = 48;
+    w = 236;
+    right = x + w - 12;
+
+    self box("plate", x - 1, y - 1, w + 2, 280, (0.6, 0.03, 0.03), 1, 0.9);
+    self box("body", x, y, w, 278, (0.035, 0.018, 0.018), 2, 0.95);
+
+    // title
+    self box("header", x, y, w, 28, (0.62, 0.03, 0.03), 3, 0.9, "gradient");
+    if(level.hoqLogo != "")
+        self box("logo", x + 8, y + 5, 18, 18, (1, 1, 1), 5, 1, level.hoqLogo);
+    brand = self text("brand", x + 12 + (20 * (level.hoqLogo != "")), y + 5, 1.4, (1, 1, 1));
+    brand setTrackedText("holdonquietly");
+    title = self text("title", right, y + 7, 1.1, (1, 0.8, 0.78));
+    title.alignX = "right";
+
+    // what the match is doing right now
+    self box("strip", x, y + 28, w, 17, (0.13, 0.02, 0.02), 3, 1);
+    elem = self text("round", x + 12, y + 30, 1.0, (0.86, 0.8, 0.8));
+    elem.label = &"round  ^7";
+    elem = self text("alive", x + 88, y + 30, 1.0, (0.86, 0.8, 0.8));
+    elem.label = &"alive  ^7";
+    elem = self text("left", x + 160, y + 30, 1.0, (0.86, 0.8, 0.8));
+    elem.label = &"to come  ^7";
+
+    // rows
+    self box("selected", x, y + 50, w, 17, (0.7, 0.05, 0.05), 4, 0.9, "gradient_fadein");
+    for(i = 0; i < 9; i++)
     {
-        self.menu.selBar fadeOverTime(0.2);
-        self.menu.selBar.alpha = 0;
-        self.menu.selTab fadeOverTime(0.2);
-        self.menu.selTab.alpha = 0;
+        rowY = y + 51 + (i * 17);
+        self text("label" + i, x + 12, rowY, 1.1, (1, 1, 1));
+        elem = self text("control" + i, right, rowY, 1.1, (1, 1, 1));
+        elem.alignX = "right";
+        elem = self box("knob" + i, right, rowY + 4, 8, 7, (1, 1, 1), 9, 0);
+        elem.alignX = "right";
     }
+    self box("track", x + w - 5, y + 50, 2, 153, (0.25, 0.06, 0.06), 4, 0);
+    self box("thumb", x + w - 5, y + 50, 2, 20, (0.85, 0.75, 0.75), 5, 0);
 
-    wait 0.25;
-
-    self clearMenuElems();
-    self destroySelector();
+    // about the selected row
+    self box("line", x + 12, y + 208, w - 24, 1, (0.35, 0.09, 0.09), 4, 1);
+    self box("icon", x + 12, y + 214, 26, 26, (1, 1, 1), 5, 0);
+    self text("desc", x + 12, y + 214, 1.0, (0.88, 0.85, 0.85));
+    self box("bar", x + 12, y + 244, w - 24, 4, (0.25, 0.06, 0.06), 4, 0);
+    self box("fill", x + 12, y + 244, 1, 4, (0.9, 0.12, 0.12), 5, 0);
+    self text("keys", x + 12, y + 258, 1.0, (0.75, 0.68, 0.68));
 }
 
 // The engine keeps every different string a script draws until the match ends, and stock
-// maps leave only about 60 slots. Running out shuts the match down, so give ours back.
+// maps leave few free slots. Running out shuts the match down, so give ours back.
 recycleText()
 {
     if(!isDefined(level.hoqAnchor))
@@ -321,10 +773,18 @@ recycleText()
     level.hoqAnchor clearAllTextAfterHudElem();
     level.hoqText = [];
 
-    // toasts still on screen lost their text too
+    // everything still on screen lost its text too
     foreach(player in level.players)
-        if(isDefined(player.notifyElems) && isDefined(player.notifyElems[2]))
-            player.notifyElems[2] setTrackedText(player.notifyElems[2].hoqString);
+    {
+        if(isDefined(player.toastText))
+            player.toastText setTrackedText(player.toastText.hoqString);
+
+        if(isDefined(player.menu) && player.menu.open)
+        {
+            player.menu.hud["brand"] setTrackedText("holdonquietly");
+            player drawRows();
+        }
+    }
 }
 
 setTrackedText(text)
@@ -336,779 +796,144 @@ setTrackedText(text)
     self setText(text);
 }
 
-displayMenu()
+drawMenu()
 {
-    self notify("menu_refresh");
-    self endon("menu_refresh");
+    if(!self.menu.open)
+        return;
 
-    self clearMenuElems();
     recycleText();
-
-    // ---- panel geometry ----
-    px = 478;
-    py = 56;
-    pw = 224;
-    rowH = 18;
-    headerH = 34;
-    footerH = 22;
-    accent = level.hoqColors[level.colorIndex];
-
-    optStartY = py + headerH + 22;                              // clears the breadcrumb
-    footerY = optStartY + (self.menu.maxDisplay * rowH) + 2;    // sits right under the last row
-    ph = (footerY - py) + footerH;
-
-    // ---- window body ----
-    self menuTrack(self createRectangle("LEFT", "TOP", px, py, pw, ph, (0.03, 0.005, 0.005), "white", 2, 0.92));
-
-    // ---- title bar (real vertical gradient material) ----
-    self menuTrack(self createRectangle("LEFT", "TOP", px, py, pw, headerH, (0.55, 0.03, 0.03), "gradient", 3, 0.85));
-    self.menu.divider = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px, py + headerH, pw, 2, accent, "white", 5, 1)));
-    if(level.hoqLogo != "")
-    {
-        // custom logo - not glowed, so it keeps its own colours
-        self menuTrack(self createRectangle("LEFT", "TOP", px + 8, py + 8, 18, 18, (1, 1, 1), level.hoqLogo, 5, 1));
-        brandX = px + 32;
-    }
-    else
-    {
-        self.menu.logoTab = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px + 12, py + 10, 4, 14, accent, "white", 5, 1)));
-        brandX = px + 22;
-    }
-
-    self.menu.brand = self menuTrack(self createText("default", 1.4, "LEFT", "TOP", brandX, py + 7, 8, (0.96, 0.96, 0.96), 1, "^7holdonquietly"));
-    self menuTrack(self createText("default", 1.0, "LEFT", "TOP", px + 16, py + headerH + 4, 8, (0.62, 0.62, 0.65), 1, self getMenuTitle()));
-
-    // ---- footer + accent frame ----
-    self menuTrack(self createRectangle("LEFT", "TOP", px, footerY, pw, footerH, (0.12, 0.01, 0.01), "white", 3, 0.95));
-    self menuTrack(self createText("default", 1.0, "LEFT", "TOP", px + 16, footerY + 5, 8, (0.75, 0.75, 0.78), 1, "^1X^7 select  ^1knife^7 back  ^1dpad^7 move"));
-    self.menu.divider2 = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px, footerY, pw, 2, accent, "white", 5, 1)));
-    self.menu.frameT   = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px, py, pw, 2, accent, "white", 6, 1)));
-    self.menu.frameB   = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px, py + ph - 2, pw, 2, accent, "white", 6, 1)));
-    self.menu.frameL   = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px, py, 3, ph, accent, "white", 6, 1)));
-    self.menu.frameR   = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", px + pw - 2, py, 2, ph, accent, "white", 6, 1)));
-
-    // ---- options ----
-    options = self getMenuOptions();
-    startIndex = self.menu.scrollOffset;
-    endIndex = min(startIndex + self.menu.maxDisplay, options.size);
-
-    displayIndex = 0;
-    for(i = startIndex; i < endIndex; i++)
-    {
-        yText = optStartY + (displayIndex * rowH);
-
-        if(i == self.menu.currentOption)
-            textColor = (1, 1, 1);
-        else
-            textColor = (0.78, 0.78, 0.8);
-
-        self menuTrack(self createText("default", 1.1, "LEFT", "TOP", px + 16, yText, 8, textColor, 1, options[i]));
-        displayIndex++;
-    }
-
-    // highlight is kept out of menu.elems so it survives the re-render and can glide
-    self updateSelector(px, pw, optStartY, rowH, accent, options.size);
-
-    // ---- scrollbar ----
-    if(options.size > self.menu.maxDisplay)
-    {
-        trackX = px + pw - 8;
-        trackY = optStartY - 2;
-        trackH = self.menu.maxDisplay * rowH;
-
-        self menuTrack(self createRectangle("LEFT", "TOP", trackX, trackY, 3, trackH, (0.18, 0.03, 0.03), "white", 4, 0.8));
-
-        maxOffset = options.size - self.menu.maxDisplay;
-        thumbH = int(trackH * (self.menu.maxDisplay / options.size));
-        if(thumbH < 16)
-            thumbH = 16;
-
-        frac = 0;
-        if(maxOffset > 0)
-            frac = self.menu.scrollOffset / maxOffset;
-        thumbY = trackY + int((trackH - thumbH) * frac);
-
-        self.menu.scrollThumb = self menuGlow(self menuTrack(self createRectangle("LEFT", "TOP", trackX, thumbY, 3, thumbH, accent, "white", 5, 1)));
-    }
+    self drawRows();
 }
 
-// The highlight persists across re-renders so it can slide to the new row
-// instead of being destroyed and popped into place.
-updateSelector(px, pw, optStartY, rowH, accent, optionCount)
+drawRows()
 {
-    if(optionCount == 0)
+    // the player this page is about left
+    if(self.menu.page == "person" && !isDefined(self.menu.arg) && self.menu.cursor["players"] > 0)
+        self.menu.page = "players";
+
+    self menuRows();
+    hud = self.menu.hud;
+    rows = self.menu.rows;
+    top = 48;
+    right = 702;
+
+    cursor = int(min(self cursor(), rows.size - 1));
+    self.menu.cursor[self.menu.page] = cursor;
+    first = int(clamp(cursor - 4, 0, max(rows.size - 9, 0)));
+
+    hud["title"] setTrackedText(self pageTitle());
+
+    for(i = 0; i < 9; i++)
     {
-        if(isDefined(self.menu.selBar))
+        label = hud["label" + i];
+        control = hud["control" + i];
+        knob = hud["knob" + i];
+        control.alpha = 0;
+        knob.alpha = 0;
+
+        if(first + i >= rows.size)
         {
-            self.menu.selBar.alpha = 0;
-            self.menu.selTab.alpha = 0;
+            label.alpha = 0;
+            continue;
         }
-        return;
+
+        r = rows[first + i];
+        color = (0.8, 0.77, 0.77);
+        if(first + i == cursor)
+            color = (1, 1, 1);
+
+        label.alpha = 1;
+        label.color = color;
+        label setTrackedText(r.label);
+
+        control.y = top + 51 + (i * 17);
+        control.color = color;
+
+        if(r.kind == "toggle" || r.kind == "share")
+        {
+            // a switch: the knob sits right and the slot lights up when it is on
+            control.alpha = 1;
+            control.y += 3;
+            control setShader("white", 20, 9);
+            knob.alpha = 1;
+            if(r.on)
+            {
+                control.color = (0.85, 0.1, 0.1);
+                knob.color = (1, 1, 1);
+                knob.x = right - 1;
+            }
+            else
+            {
+                control.color = (0.24, 0.16, 0.16);
+                knob.color = (0.6, 0.54, 0.54);
+                knob.x = right - 11;
+            }
+        }
+        else if(r.kind == "slider")
+        {
+            control.alpha = 1;
+            if(isDefined(r.text))
+                control setTrackedText(r.text);
+            else
+                control setValue(r.value);
+        }
+        else if(r.kind == "link")
+        {
+            control.alpha = 0.7;
+            control setTrackedText(">");
+        }
     }
 
-    selY = optStartY + ((self.menu.currentOption - self.menu.scrollOffset) * rowH) - 2;
+    hud["selected"] moveOverTime(0.08);
+    hud["selected"].y = top + 50 + ((cursor - first) * 17);
 
-    if(!isDefined(self.menu.selBar))
+    hud["track"].alpha = rows.size > 9;
+    hud["thumb"].alpha = rows.size > 9;
+    if(rows.size > 9)
     {
-        self.menu.selBar = self createRectangle("LEFT", "TOP", px + 3, selY, pw - 8, rowH, (0.6, 0.04, 0.04), "gradient_fadein", 4, 0.9);
-        self.menu.selTab = self createRectangle("LEFT", "TOP", px + 3, selY, 3, rowH, accent, "white", 5, 1);
+        size = int(153 * 9 / rows.size);
+        hud["thumb"] setShader("white", 2, size);
+        hud["thumb"].y = top + 50 + int((153 - size) * first / (rows.size - 9));
+    }
+
+    // about the selected row
+    r = rows[cursor];
+    hud["icon"].alpha = isDefined(r.icon);
+    hud["desc"].x = 490 + (34 * isDefined(r.icon));
+    if(isDefined(r.icon))
+        hud["icon"] setShader(r.icon, 26, 26);
+    hud["desc"] setTrackedText(r.desc);
+
+    hud["bar"].alpha = r.kind == "slider";
+    hud["fill"].alpha = r.kind == "slider";
+    if(r.kind == "slider")
+    {
+        hud["fill"] setShader("white", int(max(1, 212 * (r.value - r.low) / max(1, r.high - r.low))), 4);
+        hud["keys"] setTrackedText("[{+actionslot 3}] [{+actionslot 4}] change   [{+activate}] reset   [{+melee}] back");
     }
     else
-    {
-        self.menu.selBar.alpha = 0.9;
-        self.menu.selTab.alpha = 1;
-
-        self.menu.selBar moveOverTime(0.1);
-        self.menu.selBar.y = selY;
-
-        self.menu.selTab moveOverTime(0.1);
-        self.menu.selTab.y = selY;
-    }
-
-    // re-register for the red shimmer (the glow list is rebuilt each render)
-    self menuGlow(self.menu.selTab);
+        hud["keys"] setTrackedText("[{+activate}] select   [{+melee}] back");
 }
 
-destroySelector()
-{
-    if(isDefined(self.menu.selBar))
-        self.menu.selBar destroy();
-    if(isDefined(self.menu.selTab))
-        self.menu.selTab destroy();
-
-    self.menu.selBar = undefined;
-    self.menu.selTab = undefined;
-}
-
-menuAnimations()
+// numbers in the strip, and the slow pulse of the border
+menuLive()
 {
     self endon("disconnect");
-    self endon("stop_menu_animations");
+    self endon("menu_closed");
 
-    for(;;)
+    for(i = 0; ; i++)
     {
-        if(self.menu.open && isDefined(self.menu.glow))
+        self.menu.hud["round"] setValue(level.round_number);
+        self.menu.hud["alive"] setValue(getAIArray(level.zombie_team).size);
+        self.menu.hud["left"] setValue(level.zombie_total);
+
+        if(i % 5 == 0)
         {
-            currentColor = level.hoqColors[level.colorIndex];
-            foreach(elem in self.menu.glow)
-            {
-                if(isDefined(elem))
-                {
-                    elem fadeOverTime(0.55);
-                    elem.color = currentColor;
-                }
-            }
+            self.menu.hud["plate"] fadeOverTime(1.2);
+            self.menu.hud["plate"].color = (0.45 + (0.35 * (i % 10 == 0)), 0.03, 0.03);
         }
-        wait 0.55;
+        wait 0.25;
     }
-}
-
-menuUp()
-{
-    options = self getMenuOptions();
-    if(options.size == 0)
-        return;
-
-    self.menu.currentOption--;
-
-    if(self.menu.currentOption < 0)
-        self.menu.currentOption = options.size - 1;
-
-    if(self.menu.currentOption < self.menu.scrollOffset)
-        self.menu.scrollOffset = self.menu.currentOption;
-    else if(self.menu.currentOption >= (self.menu.scrollOffset + self.menu.maxDisplay))
-        self.menu.scrollOffset = self.menu.currentOption - self.menu.maxDisplay + 1;
-
-    self thread displayMenu();
-    self playLocalSound("zmb_menu_move");
-}
-
-menuDown()
-{
-    options = self getMenuOptions();
-    if(options.size == 0)
-        return;
-
-    self.menu.currentOption++;
-
-    if(self.menu.currentOption >= options.size)
-        self.menu.currentOption = 0;
-
-    if(self.menu.currentOption < self.menu.scrollOffset)
-        self.menu.scrollOffset = self.menu.currentOption;
-    else if(self.menu.currentOption >= (self.menu.scrollOffset + self.menu.maxDisplay))
-        self.menu.scrollOffset = self.menu.currentOption - self.menu.maxDisplay + 1;
-
-    self thread displayMenu();
-    self playLocalSound("zmb_menu_move");
-}
-
-menuGoBack()
-{
-    // derive the parent instead of trusting previousMenu, which used to go stale
-    // and trap you in online_players forever
-    if(self.menu.currentMenu == "online_player_options")
-        self.menu.currentMenu = "online_players";
-    else
-        self.menu.currentMenu = "main";
-
-    self.menu.previousMenu = "main";
-    self.menu.currentOption = 0;
-    self.menu.scrollOffset = 0;
-    self thread displayMenu();
-    self playLocalSound("zmb_cha_ching");
-}
-
-// re-render after an action so toggles flip live
-refreshMenu()
-{
-    self endon("disconnect");
-    wait 0.05;
-    if(self.menu.open)
-        self thread displayMenu();
-}
-
-sliderIncrease()
-{
-    option = self.menu.currentOption;
-    menu = self.menu.currentMenu;
-
-    if(menu == "player")
-    {
-        if(option == 5) // Speed
-        {
-            self.menu.sliders.speed += 0.5;
-            if(self.menu.sliders.speed > 5.0)
-                self.menu.sliders.speed = 5.0;
-
-            if(isDefined(self.speedBoost) && self.speedBoost)
-                self setMoveSpeedScale(self.menu.sliders.speed);
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-        else if(option == 6) // Jump height
-        {
-            self.menu.sliders.jumpHeight += 50;
-            if(self.menu.sliders.jumpHeight > 999)
-                self.menu.sliders.jumpHeight = 999;
-
-            if(isDefined(self.jumpBoost) && self.jumpBoost)
-                setDvar("jump_height", self.menu.sliders.jumpHeight);
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "visual")
-    {
-        if(option == 1) // FOV
-        {
-            self.menu.sliders.fov += 5;
-            if(self.menu.sliders.fov > 120)
-                self.menu.sliders.fov = 120;
-
-            self setClientDvar("cg_fov", self.menu.sliders.fov);
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "aimbot")
-    {
-        if(option == 1) // Aim range
-        {
-            self.menu.sliders.aimRange += 250;
-            if(self.menu.sliders.aimRange > 5000)
-                self.menu.sliders.aimRange = 5000;
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "zombie")
-    {
-        if(option == 3) // Zombie speed
-        {
-            self setZombieSpeed(1);
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-}
-
-sliderDecrease()
-{
-    option = self.menu.currentOption;
-    menu = self.menu.currentMenu;
-
-    if(menu == "player")
-    {
-        if(option == 5) // Speed
-        {
-            self.menu.sliders.speed -= 0.5;
-            if(self.menu.sliders.speed < 0.5)
-                self.menu.sliders.speed = 0.5;
-
-            if(isDefined(self.speedBoost) && self.speedBoost)
-                self setMoveSpeedScale(self.menu.sliders.speed);
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-        else if(option == 6) // Jump height
-        {
-            self.menu.sliders.jumpHeight -= 50;
-            if(self.menu.sliders.jumpHeight < 39)
-                self.menu.sliders.jumpHeight = 39;
-
-            if(isDefined(self.jumpBoost) && self.jumpBoost)
-                setDvar("jump_height", self.menu.sliders.jumpHeight);
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "visual")
-    {
-        if(option == 1) // FOV
-        {
-            self.menu.sliders.fov -= 5;
-            if(self.menu.sliders.fov < 65)
-                self.menu.sliders.fov = 65;
-
-            self setClientDvar("cg_fov", self.menu.sliders.fov);
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "aimbot")
-    {
-        if(option == 1) // Aim range
-        {
-            self.menu.sliders.aimRange -= 250;
-            if(self.menu.sliders.aimRange < 250)
-                self.menu.sliders.aimRange = 250;
-
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-    else if(menu == "zombie")
-    {
-        if(option == 3) // Zombie speed
-        {
-            self setZombieSpeed(-1);
-            self thread displayMenu();
-            self playLocalSound("zmb_menu_move");
-        }
-    }
-}
-
-menuSelect()
-{
-    option = self.menu.currentOption;
-
-    self playLocalSound("zmb_cha_ching");
-
-    switch(self.menu.currentMenu)
-    {
-        case "main":
-            switch(option)
-            {
-                case 0: self.menu.previousMenu = "main"; self.menu.currentMenu = "player"; break;
-                case 1: self.menu.previousMenu = "main"; self.menu.currentMenu = "weapons"; break;
-                case 2: self.menu.previousMenu = "main"; self.menu.currentMenu = "perks"; break;
-                case 3: self.menu.previousMenu = "main"; self.menu.currentMenu = "powerups"; break;
-                case 4: self.menu.previousMenu = "main"; self.menu.currentMenu = "zombie"; break;
-                case 5: self.menu.previousMenu = "main"; self.menu.currentMenu = "teleport"; break;
-                case 6: self.menu.previousMenu = "main"; self.menu.currentMenu = "troll"; break;
-                case 7: self.menu.previousMenu = "main"; self.menu.currentMenu = "aimbot"; break;
-                case 8: self.menu.previousMenu = "main"; self.menu.currentMenu = "stats"; break;
-                case 9: self.menu.previousMenu = "main"; self.menu.currentMenu = "round"; break;
-                case 10: self.menu.previousMenu = "main"; self.menu.currentMenu = "visual"; break;
-                case 11: self.menu.previousMenu = "main"; self.menu.currentMenu = "online_players"; break;
-            }
-            self.menu.currentOption = 0;
-            self.menu.scrollOffset = 0;
-            self thread displayMenu();
-            return;
-
-        case "player":
-            switch(option)
-            {
-                case 0: self thread toggleGodMode(); break;
-                case 1: self thread toggleUnlimitedAmmo(); break;
-                case 2: self thread giveMaxPoints(); break;
-                case 3: self thread megaPoints(); break;
-                case 4: self thread unlockAllPerks(); break;
-                case 5: self thread toggleSpeed(); break;
-                case 6: self thread toggleJumpHeight(); break;
-                case 7: self thread toggleInvisibility(); break;
-                case 8: self thread toggleNoFallDamage(); break;
-                case 9: self thread giveRiotShield(); break;
-                case 10: self thread refillHealth(); break;
-                case 11: self thread suicidePlayer(); break;
-            }
-            break;
-
-        case "perks":
-            switch(option)
-            {
-                case 0: self thread givePerkNamed("specialty_armorvest", "juggernog"); break;
-                case 1: self thread givePerkNamed("specialty_fastreload", "speed cola"); break;
-                case 2: self thread givePerkNamed("specialty_rof", "double tap"); break;
-                case 3: self thread givePerkNamed("specialty_quickrevive", "quick revive"); break;
-                case 4: self thread givePerkNamed("specialty_longersprint", "stamin-up"); break;
-                case 5: self thread givePerkNamed("specialty_additionalprimaryweapon", "mule kick"); break;
-                case 6: self thread givePerkNamed("specialty_flakjacket", "phd flopper"); break;
-                case 7: self thread givePerkNamed("specialty_deadshot", "deadshot"); break;
-                case 8: self thread unlockAllPerks(); break;
-            }
-            break;
-
-        case "weapons":
-            switch(option)
-            {
-                case 0: self thread giveZmWeapon("ray_gun_zm"); break;
-                case 1: self thread giveZmWeapon("raygun_mark2_zm"); break;
-                case 2: self thread giveZmWeapon("slipgun_zm"); break;
-                case 3: self thread giveZmWeapon("blundergat_zm"); break;
-                case 4: self thread giveZmWeapon("blundersplat_zm"); break;
-                case 5: self thread giveZmWeapon("jetgun_zm"); break;
-                case 6: self thread giveZmWeapon("staff_water_zm"); break;
-                case 7: self thread giveZmWeapon("staff_fire_zm"); break;
-                case 8: self thread giveZmWeapon("staff_air_zm"); break;
-                case 9: self thread giveZmWeapon("staff_lightning_zm"); break;
-                case 10: self thread giveZmWeapon("galil_zm"); break;
-                case 11: self thread giveZmWeapon("hamr_zm"); break;
-                case 12: self thread giveZmWeapon("an94_zm"); break;
-                case 13: self thread giveZmWeapon("usrpg_zm"); break;
-                case 14: self thread upgradeCurrent(); break;
-                case 15: self thread papAllWeapons(); break;
-                case 16: self thread giveAllWeapons(); break;
-                case 17: self thread maxAmmoCurrent(); break;
-                case 18: self thread takeAllWeapons(); break;
-            }
-            break;
-
-        case "powerups":
-            switch(option)
-            {
-                case 0: self thread spawnPowerup("nuke"); break;
-                case 1: self thread spawnPowerup("insta_kill"); break;
-                case 2: self thread spawnPowerup("double_points"); break;
-                case 3: self thread spawnPowerup("full_ammo"); break;
-                case 4: self thread spawnPowerup("carpenter"); break;
-                case 5: self thread spawnPowerup("fire_sale"); break;
-                case 6: self thread spawnPowerup("bonfire_sale"); break;
-                case 7: self thread spawnPowerup("minigun"); break;
-                case 8: self thread spawnPowerup("zombie_blood"); break;
-                case 9: self thread spawnPowerup("free_perk"); break;
-                case 10: self thread spawnPowerup("bonus_points_player"); break;
-                case 11: self thread spawnAllPowerups(); break;
-            }
-            break;
-
-        case "zombie":
-            switch(option)
-            {
-                case 0: self thread killAllZombies(); break;
-                case 1: self thread freezeZombies(); break;
-                case 2: self thread teleportZombies(); break;
-                case 3: break; // slider
-                case 4: self thread explodeZombies(); break;
-                case 5: self thread headlessZombies(); break;
-                case 6: self thread zombieIgnoreMe(); break;
-                case 7: self thread launchAllZombies(); break;
-            }
-            break;
-
-        case "teleport":
-            switch(option)
-            {
-                case 0: self thread teleportToSpawn(); break;
-                case 1: self thread teleportToCrosshair(); break;
-                case 2: self thread savePosition(); break;
-                case 3: self thread loadPosition(); break;
-                case 4: self thread teleportToPAP(); break;
-            }
-            break;
-
-        case "troll":
-            switch(option)
-            {
-                case 0: self thread toggleExplosiveBullets(); break;
-                case 1: self thread toggleTeleportGun(); break;
-                case 2: self thread teleportToCrosshair(); break;
-                case 3: self thread launchAllZombies(); break;
-            }
-            break;
-
-        case "aimbot":
-            switch(option)
-            {
-                case 0: self thread toggleAimbot(); break;
-                case 1: break; // slider
-                case 2: self thread toggleAimHead(); break;
-                case 3: self thread toggleAimVisible(); break;
-                case 4: self thread toggleAimPunch(); break;
-            }
-            break;
-
-        case "stats":
-            switch(option)
-            {
-                case 0: self thread setCustomKills(); break;
-                case 1: self thread setCustomHeadshots(); break;
-                case 2: self thread setCustomDowns(); break;
-                case 3: self thread setCustomRevives(); break;
-                case 4: self thread maxAllStats(); break;
-                case 5: self thread resetAllStats(); break;
-            }
-            break;
-
-        case "round":
-            switch(option)
-            {
-                case 0: self thread setRound(10); break;
-                case 1: self thread setRound(20); break;
-                case 2: self thread setRound(50); break;
-                case 3: self thread setRound(100); break;
-                case 4: self thread setRound(255); break;
-                case 5: self thread nextRound(); break;
-                case 6: self thread previousRound(); break;
-                case 7: self thread pauseRound(); break;
-            }
-            break;
-
-        case "visual":
-            switch(option)
-            {
-                case 0: self thread toggleThirdPerson(); break;
-                case 1: break; // slider
-                case 2: self thread toggleFullbright(); break;
-            }
-            break;
-
-        case "online_players":
-            players = level.players;
-            if(option < players.size)
-            {
-                self.menu.selectedPlayer = players[option];
-                self.menu.previousMenu = "online_players";
-                self.menu.currentMenu = "online_player_options";
-                self.menu.currentOption = 0;
-                self.menu.scrollOffset = 0;
-                self thread displayMenu();
-            }
-            return;
-
-        case "online_player_options":
-            switch(option)
-            {
-                case 0: self thread teleportToPlayer(); break;
-                case 1: self thread teleportPlayerToMe(); break;
-                case 2: self thread givePlayerGod(); break;
-                case 3: self thread takePlayerGod(); break;
-                case 4: self thread givePlayerPoints(); break;
-                case 5: self thread givePlayerAllPerks(); break;
-                case 6: self thread givePlayerAllWeapons(); break;
-                case 7: self thread killPlayer(); break;
-                case 8: self thread freezePlayer(); break;
-                case 9: self thread blindPlayer(); break;
-                case 10: self thread launchPlayer(); break;
-            }
-            break;
-    }
-
-    // live update so [on]/[off] and slider labels refresh immediately
-    self thread refreshMenu();
-}
-
-getMenuTitle()
-{
-    switch(self.menu.currentMenu)
-    {
-        case "main": return "main menu";
-        case "player": return "player options";
-        case "perks": return "perk options";
-        case "troll": return "troll menu";
-        case "aimbot": return "aimbot";
-        case "weapons": return "weapon options";
-        case "powerups": return "powerup options";
-        case "zombie": return "zombie options";
-        case "teleport": return "teleport options";
-        case "stats": return "stats options";
-        case "round": return "round options";
-        case "visual": return "visual options";
-        case "online_players": return "online players";
-        case "online_player_options":
-            if(isDefined(self.menu.selectedPlayer))
-                return self toLowerString(self.menu.selectedPlayer.name);
-            return "player options";
-    }
-    return "";
-}
-
-getMenuOptions()
-{
-    switch(self.menu.currentMenu)
-    {
-        case "main":
-            return array("^7player options", "^7weapon options", "^7perk options", "^7powerup options",
-                        "^7zombie options", "^7teleport options", "^7troll menu", "^7aimbot",
-                        "^7stats options", "^7round options", "^7visual options",
-                        "^7online players");
-
-        case "player":
-            return array("^7god mode: " + self getToggleText(self.godmode),
-                        "^7unlimited ammo: " + self getToggleText(self.unlimitedAmmo),
-                        "^7max points (50k)",
-                        "^7mega points (1m)",
-                        "^7unlock all perks",
-                        "^7speed: <^1" + self.menu.sliders.speed + "^7> " + self getToggleText(self.speedBoost),
-                        "^7jump height: <^1" + self.menu.sliders.jumpHeight + "^7> " + self getToggleText(self.jumpBoost),
-                        "^7invisibility: " + self getToggleText(self.invisible),
-                        "^7no fall damage: " + self getToggleText(self.noFallDamage),
-                        "^7give riot shield",
-                        "^7refill health",
-                        "^7suicide");
-
-        case "perks":
-            return array("^7juggernog", "^7speed cola", "^7double tap", "^7quick revive",
-                        "^7stamin-up", "^7mule kick", "^7phd flopper", "^7deadshot",
-                        "^7give all perks");
-
-        case "weapons":
-            return array("^7ray gun", "^7ray gun mark 2", "^7sliquifier",
-                        "^7blundergat", "^7acid gat", "^7jet gun", "^7staff of ice",
-                        "^7staff of fire", "^7staff of wind", "^7staff of lightning",
-                        "^7galil", "^7hamr", "^7an-94", "^7rpg",
-                        "^7upgrade current weapon", "^7pack-a-punch all", "^7give all weapons",
-                        "^7max ammo", "^7take all weapons");
-
-        case "powerups":
-            return array("^7nuke", "^7insta kill", "^7double points", "^7max ammo",
-                        "^7carpenter", "^7fire sale", "^7bonfire sale", "^7minigun",
-                        "^7zombie blood", "^7free perk", "^7bonus points", "^7all powerups");
-
-        case "zombie":
-            return array("^7kill all zombies",
-                        "^7freeze zombies: " + self getToggleText(level.zombiesFrozen),
-                        "^7teleport zombies to me",
-                        "^7zombie speed: <^1" + zombieSpeedName(self.menu.sliders.zombieSpeed) + "^7>",
-                        "^7explode all zombies",
-                        "^7headless zombies",
-                        "^7zombies ignore me: " + self getToggleText(self.zombieIgnore),
-                        "^7launch all zombies");
-
-        case "teleport":
-            return array("^7teleport to spawn", "^7teleport to crosshair", "^7save position",
-                        "^7load position", "^7teleport to pap");
-
-        case "troll":
-            return array("^7explosive bullets: " + self getToggleText(self.explosiveBullets),
-                        "^7teleport gun: " + self getToggleText(self.teleportGun),
-                        "^7teleport to crosshair",
-                        "^7launch all zombies");
-
-        case "aimbot":
-            return array("^7aimbot: " + self getToggleText(self.aimbot),
-                        "^7range: <^1" + self.menu.sliders.aimRange + "^7>",
-                        "^7lock to head: " + self getToggleText(self.aimHead),
-                        "^7visible only: " + self getToggleText(self.aimVisible),
-                        "^7auto wallbang: " + self getToggleText(self.aimPunch));
-
-        case "stats":
-            return array("^7add 1000 kills", "^7add 500 headshots", "^7reset downs", "^7add 100 revives",
-                        "^7max all stats", "^7reset all stats");
-
-        case "round":
-            return array("^7round 10", "^7round 20", "^7round 50", "^7round 100", "^7round 255",
-                        "^7next round", "^7previous round", "^7pause round: " + self getToggleText(level.roundPaused));
-
-        case "visual":
-            return array("^7third person: " + self getToggleText(self.thirdPerson),
-                        "^7fov: <^1" + self.menu.sliders.fov + "^7>",
-                        "^7fullbright: " + self getToggleText(self.fullbright));
-
-        case "online_players":
-            options = array();
-            players = level.players;
-            foreach(player in players)
-            {
-                if(player == self)
-                    options[options.size] = "^7" + self toLowerString(player.name) + " ^1(you)";
-                else
-                    options[options.size] = "^7" + self toLowerString(player.name);
-            }
-            return options;
-
-        case "online_player_options":
-            if(isDefined(self.menu.selectedPlayer))
-            {
-                return array("^7teleport to player", "^7teleport player to me", "^7give god mode",
-                            "^7take god mode", "^7give 10000 points", "^7give all perks",
-                            "^7give all weapons", "^7kill player", "^7freeze player",
-                            "^7blind player", "^7launch player");
-            }
-            return array();
-    }
-    return array();
-}
-
-getToggleText(value)
-{
-    if(!isDefined(value) || !value)
-        return "[^1off^7]";
-    return "[^2on^7]";
-}
-
-toLowerString(str)
-{
-    lower = "";
-    for(i = 0; i < str.size; i++)
-    {
-        char = str[i];
-        if(char >= "A" && char <= "Z")
-        {
-            switch(char)
-            {
-                case "A": lower += "a"; break;
-                case "B": lower += "b"; break;
-                case "C": lower += "c"; break;
-                case "D": lower += "d"; break;
-                case "E": lower += "e"; break;
-                case "F": lower += "f"; break;
-                case "G": lower += "g"; break;
-                case "H": lower += "h"; break;
-                case "I": lower += "i"; break;
-                case "J": lower += "j"; break;
-                case "K": lower += "k"; break;
-                case "L": lower += "l"; break;
-                case "M": lower += "m"; break;
-                case "N": lower += "n"; break;
-                case "O": lower += "o"; break;
-                case "P": lower += "p"; break;
-                case "Q": lower += "q"; break;
-                case "R": lower += "r"; break;
-                case "S": lower += "s"; break;
-                case "T": lower += "t"; break;
-                case "U": lower += "u"; break;
-                case "V": lower += "v"; break;
-                case "W": lower += "w"; break;
-                case "X": lower += "x"; break;
-                case "Y": lower += "y"; break;
-                case "Z": lower += "z"; break;
-                default: lower += char; break;
-            }
-        }
-        else
-        {
-            lower += char;
-        }
-    }
-    return lower;
 }
 
 // branded on-screen toast (replaces plain chat prints)
@@ -1123,72 +948,44 @@ showNotify(message)
     self notify("hoq_notify_new");
     self endon("hoq_notify_new");
 
-    // clear any previous toast
-    if(isDefined(self.notifyElems))
+    if(isDefined(self.toastText))
     {
-        foreach(e in self.notifyElems)
-            if(isDefined(e))
-                e destroy();
+        self.toastText destroy();
+        self.toastBack destroy();
     }
-    self.notifyElems = [];
 
-    accent = level.hoqColors[level.colorIndex];
-    bx = 478;
-    by = 24;
-    bw = 224;
-    bh = 26;
+    recycleText();
+    self.toastBack = self createRectangle(477, 20, 238, 22, (0.14, 0.02, 0.02), "white", 9, 0.92);
+    self.toastText = self createText(490, 24, 1.1, 11, (1, 1, 1));
+    self.toastText setTrackedText(message);
 
-    bar = self createRectangle("LEFT", "TOP", bx, by, bw, bh, (0.10, 0.008, 0.008), "white", 9, 0.9);
-    tab = self createRectangle("LEFT", "TOP", bx, by, 4, bh, accent, "white", 10, 1);
-    txt = self createText("default", 1.25, "LEFT", "TOP", bx + 14, by + 6, 11, (1, 1, 1), 1, "^1hoq  ^7" + message);
-
-    self.notifyElems = array(bar, tab, txt);
-
-    // slide in from the left while fading up
-    foreach(e in self.notifyElems)
+    foreach(elem in array(self.toastBack, self.toastText))
     {
-        target = e.alpha;
-        finalX = e.x;
-
-        e.x = finalX - 18;
-        e.alpha = 0;
-
-        e moveOverTime(0.15);
-        e.x = finalX;
-        e fadeOverTime(0.15);
-        e.alpha = target;
+        target = elem.alpha;
+        elem.alpha = 0;
+        elem.y -= 8;
+        elem moveOverTime(0.12);
+        elem.y += 8;
+        elem fadeOverTime(0.12);
+        elem.alpha = target;
     }
 
     wait 2.2;
 
-    foreach(e in self.notifyElems)
+    foreach(elem in array(self.toastBack, self.toastText))
     {
-        if(isDefined(e))
-        {
-            e fadeOverTime(0.4);
-            e.alpha = 0;
-        }
+        elem fadeOverTime(0.3);
+        elem.alpha = 0;
     }
 
-    wait 0.45;
-
-    foreach(e in self.notifyElems)
-        if(isDefined(e))
-            e destroy();
-    self.notifyElems = [];
+    wait 0.35;
+    self.toastText destroy();
+    self.toastBack destroy();
 }
 
-// Helper functions
-createRectangle(align, relative, x, y, width, height, color, shader, sort, alpha)
+createRectangle(x, y, width, height, color, shader, sort, alpha)
 {
     hud = newClientHudElem(self);
-    hud.elemType = "bar";
-    hud.width = width;
-    hud.height = height;
-    hud.align = align;
-    hud.relative = relative;
-    hud.xOffset = 0;
-    hud.yOffset = 0;
     hud.x = x;
     hud.y = y;
     hud.color = color;
@@ -1199,90 +996,480 @@ createRectangle(align, relative, x, y, width, height, color, shader, sort, alpha
     return hud;
 }
 
-createText(font, fontscale, align, relative, x, y, sort, color, alpha, text)
+createText(x, y, scale, sort, color)
 {
     hud = newClientHudElem(self);
-    hud.elemType = "text";
-    hud.font = font;
-    hud.fontscale = fontscale;
-    hud.align = align;
-    hud.relative = relative;
-    hud.xOffset = 0;
-    hud.yOffset = 0;
+    hud.font = "default";
+    hud.fontscale = scale;
     hud.x = x;
     hud.y = y;
     hud.sort = sort;
     hud.color = color;
-    hud.alpha = alpha;
     hud.hideWhenInMenu = true;
-    hud setTrackedText(text);
     return hud;
 }
 
-// PLAYER OPTIONS
+// PLAYER
 
-toggleGodMode()
+setGod(on)
 {
-    if(!isDefined(self.godmode))
-        self.godmode = false;
-
-    self.godmode = !self.godmode;
-
-    if(self.godmode)
-    {
+    if(on)
         self enableInvulnerability();
-        self wprint("god mode: [^2on^7]");
-    }
     else
-    {
         self disableInvulnerability();
-        self wprint("god mode: [^1off^7]");
-    }
 }
 
-toggleUnlimitedAmmo()
-{
-    if(!isDefined(self.unlimitedAmmo))
-        self.unlimitedAmmo = false;
-
-    self.unlimitedAmmo = !self.unlimitedAmmo;
-
-    if(self.unlimitedAmmo)
-    {
-        self thread doUnlimitedAmmo();
-        self wprint("unlimited ammo: [^2on^7]");
-    }
-    else
-    {
-        self notify("stop_unlimited_ammo");
-        self wprint("unlimited ammo: [^1off^7]");
-    }
-}
-
-doUnlimitedAmmo()
+setAmmo(on)
 {
     self endon("disconnect");
-    self endon("stop_unlimited_ammo");
 
-    for(;;)
+    while(self isOn("ammo"))
     {
-        currentWeapon = self getCurrentWeapon();
-
-        if(currentWeapon != "none")
+        weapon = self getCurrentWeapon();
+        if(weapon != "none")
         {
-            self setWeaponAmmoClip(currentWeapon, weaponClipSize(currentWeapon));
-            self giveMaxAmmo(currentWeapon);
+            self setWeaponAmmoClip(weapon, weaponClipSize(weapon));
+            self giveMaxAmmo(weapon);
         }
-
         wait 0.05;
     }
 }
 
-giveMaxPoints()
+setInstakill(on)
 {
-    self maps\mp\zombies\_zm_score::add_to_player_score(50000);
-    self wprint("+50000 points");
+    self.personal_instakill = on;
 }
+
+setSpeed(value)
+{
+    self setMoveSpeedScale(value / 100);
+}
+
+setWorldDvar(value, dvar)
+{
+    setDvar(dvar, value);
+}
+
+setDoubleJump(on)
+{
+    self endon("disconnect");
+
+    while(self isOn("doublejump"))
+    {
+        while(!self isOnGround() || !self jumpButtonPressed())
+            wait 0.05;
+        while(self jumpButtonPressed())
+            wait 0.05;
+
+        // in the air now: one more press before landing
+        while(!self isOnGround())
+        {
+            if(self jumpButtonPressed() && self isOn("doublejump"))
+            {
+                velocity = self getVelocity();
+                self setVelocity((velocity[0], velocity[1], 320));
+                break;
+            }
+            wait 0.05;
+        }
+        wait 0.05;
+    }
+}
+
+setFly(on)
+{
+    self endon("disconnect");
+
+    if(!on || isDefined(self.flyer))
+        return;
+
+    self.flyer = spawn("script_origin", self.origin);
+    self playerLinkTo(self.flyer);
+
+    while(self isOn("fly") && isAlive(self))
+    {
+        move = self getNormalizedMovement();
+        angles = self getPlayerAngles();
+        speed = 22;
+        if(self sprintButtonPressed())
+            speed = 70;
+
+        step = (anglesToForward(angles) * move[0]) + (anglesToRight(angles) * move[1]);
+        self.flyer.origin += step * speed;
+        wait 0.05;
+    }
+
+    self unlink();
+    self.flyer delete();
+    self.hoqOn["fly"] = false;
+}
+
+setSprint(on)
+{
+    if(on)
+        self setPerk("specialty_unlimitedsprint");
+    else
+        self unsetPerk("specialty_unlimitedsprint");
+}
+
+setNoFall(on)
+{
+    if(on)
+    {
+        setDvar("bg_fallDamageMaxHeight", 100000);
+        setDvar("bg_fallDamageMinHeight", 99999);
+    }
+    else
+    {
+        setDvar("bg_fallDamageMinHeight", 128);
+        setDvar("bg_fallDamageMaxHeight", 300);
+    }
+}
+
+setHealth(value)
+{
+    self setMaxHealth(value);
+    self.health = int(value);
+}
+
+refillHealth()
+{
+    self.health = self.maxHealth;
+    self wprint("health is full");
+}
+
+reviveSelf()
+{
+    if(!self maps\mp\zombies\_zm_laststand::player_is_in_laststand())
+    {
+        self wprint("you are not down");
+        return;
+    }
+    self maps\mp\zombies\_zm_laststand::auto_revive(self);
+}
+
+setInvisible(on)
+{
+    if(on)
+        self hide();
+    else
+        self show();
+}
+
+setIgnore(on)
+{
+    self.ignoreme = on;
+}
+
+addPoints(amount)
+{
+    self maps\mp\zombies\_zm_score::add_to_player_score(amount);
+    self wprint("+" + amount + " points");
+}
+
+losePoints()
+{
+    self maps\mp\zombies\_zm_score::minus_to_player_score(self.score, true);
+    self wprint("points gone");
+}
+
+suicidePlayer()
+{
+    self disableInvulnerability();
+    self.hoqOn["god"] = false;
+    self doDamage(self.health + 100, self.origin);
+}
+
+// WEAPONS
+
+gunGroup(weapon)
+{
+    if(isInArray(strTok("ray_gun_zm raygun_mark2_zm slipgun_zm blundergat_zm blundersplat_zm jetgun_zm slowgun_zm staff_water_zm staff_fire_zm staff_air_zm staff_lightning_zm", " "), weapon))
+        return "wonder weapons";
+    if(weapon == "m32_zm") // the engine calls it a grenade
+        return "launchers";
+    if(is_offhand_weapon(weapon) || is_melee_weapon(weapon) || is_equipment(weapon))
+        return "equipment";
+
+    switch(weaponClass(weapon))
+    {
+        case "pistol":
+        case "pistolspread":
+        case "pistol spread":
+            return "pistols";
+        case "smg":
+            return "smgs";
+        case "spread":
+            return "shotguns";
+        case "mg":
+            return "machine guns";
+        case "rocketlauncher":
+            return "launchers";
+        case "rifle":
+            return "rifles";
+    }
+    return "equipment";
+}
+
+gunsIn(group)
+{
+    if(!isDefined(level.hoqGuns))
+    {
+        level.hoqGuns = [];
+        foreach(weapon in getArrayKeys(level.zombie_weapons))
+        {
+            name = gunGroup(weapon);
+            if(!isDefined(level.hoqGuns[name]))
+                level.hoqGuns[name] = [];
+            level.hoqGuns[name][level.hoqGuns[name].size] = weapon;
+        }
+    }
+
+    if(isDefined(level.hoqGuns[group]))
+        return level.hoqGuns[group];
+    return [];
+}
+
+// the game's code names are not what is written on the gun
+gunName(weapon)
+{
+    if(!isDefined(level.hoqGunNames))
+    {
+        level.hoqGunNames = [];
+        foreach(pair in strTok("raygun_mark2=ray gun mark 2,slipgun=sliquifier,blundersplat=acid gat,jetgun=jet gun,slowgun=paralyzer,staff_water=staff of ice,staff_air=staff of wind,staff_fire=staff of fire,staff_lightning=staff of lightning,usrpg=rpg,m32=war machine,fnfal=fal,dsr50=dsr 50,barretm82=barrett m82,870mcs=remington 870,rottweil72=olympia,saiga12=s12,srm1216=m1216,tar21=mtar,xm8=m8a1,type95=type 25,ak74u=ak-74u,ak74u_extclip=ak-74u extended,mp5k=mp5,mp40_stalker=mp40 with stock,mp44=stg-44,qcw05=chicom cqb,pdw57=pdw-57,evoskorpion=skorpion evo,thompson=m1927,uzi=uzi,beretta93r=b23r,beretta93r_extclip=b23r extended,judge=executioner,kard=kap-40,fiveseven=five-seven,fivesevendw=dual five-seven,m1911=m1911,c96=mauser c96,saritch=smr,hk416=m27,svu=svu-as,an94=an-94,rnma=remington new model,lsat=lsat,mg08=mg08,hamr=hamr,knife_ballistic=ballistic knife,knife_ballistic_bowie=ballistic knife + bowie,knife_ballistic_no_melee=ballistic knife + galva,bowie_knife=bowie knife,tazer_knuckles=galvaknuckles,frag_grenade=frag grenades,sticky_grenade=semtex,claymore=claymores,cymbal_monkey=monkey bombs,emp_grenade=emp grenades,time_bomb=time bomb,beacon=g-strike,bouncing_tomahawk=hells retriever,upgraded_tomahawk=hells redeemer,minigun_alcatraz=death machine,riotshield=riot shield,alcatraz_shield=riot shield,tomb_shield=riot shield,equip_dieseldrone=maxis drone", ","))
+        {
+            part = strTok(pair, "=");
+            level.hoqGunNames[part[0]] = part[1];
+        }
+    }
+
+    name = "";
+    foreach(i, part in strTok(weapon, "_"))
+    {
+        if(part == "zm")
+            continue;
+        if(i)
+            name += "_";
+        name += part;
+    }
+
+    if(isDefined(level.hoqGunNames[name]))
+        return level.hoqGunNames[name];
+
+    return spaced(name);
+}
+
+giveZmWeapon(weapon)
+{
+    if(gunGroup(weapon) == "equipment")
+    {
+        self maps\mp\zombies\_zm_weapons::weapon_give(weapon, false);
+        self wprint(gunName(weapon));
+        return;
+    }
+
+    give = weapon;
+    if(self isOn("upgraded") && maps\mp\zombies\_zm_weapons::can_upgrade_weapon(weapon))
+        give = maps\mp\zombies\_zm_weapons::get_upgrade_weapon(weapon);
+
+    self giveWeapon(give, 0, self maps\mp\zombies\_zm_weapons::get_pack_a_punch_weapon_options(give));
+    self switchToWeapon(give);
+    self giveMaxAmmo(give);
+    self wprint(gunName(weapon));
+}
+
+giveAllWeapons()
+{
+    foreach(weapon in strTok("ray_gun_zm raygun_mark2_zm galil_zm hamr_zm an94_zm scar_zm mg08_zm dsr50_zm", " "))
+        if(isDefined(level.zombie_weapons[weapon]))
+        {
+            self giveWeapon(weapon);
+            self giveMaxAmmo(weapon);
+        }
+
+    self wprint("weapons given");
+}
+
+upgradeWeapon(weapon)
+{
+    if(!maps\mp\zombies\_zm_weapons::can_upgrade_weapon(weapon) || maps\mp\zombies\_zm_weapons::is_weapon_upgraded(weapon))
+        return false;
+
+    self swapWeapon(weapon, maps\mp\zombies\_zm_weapons::get_upgrade_weapon(weapon));
+    return true;
+}
+
+swapWeapon(old, new)
+{
+    self takeWeapon(old);
+    self giveWeapon(new, 0, self maps\mp\zombies\_zm_weapons::get_pack_a_punch_weapon_options(new));
+    self switchToWeapon(new);
+    self giveMaxAmmo(new);
+}
+
+upgradeCurrent()
+{
+    if(self upgradeWeapon(self getCurrentWeapon()))
+        self wprint("weapon upgraded");
+    else
+        self wprint("this one cannot be upgraded");
+}
+
+downgradeCurrent()
+{
+    weapon = self getCurrentWeapon();
+    if(!isDefined(level.zombie_weapons_upgraded[weapon]))
+    {
+        self wprint("this one is not upgraded");
+        return;
+    }
+    self swapWeapon(weapon, level.zombie_weapons_upgraded[weapon]);
+    self wprint("back to normal");
+}
+
+papAllWeapons()
+{
+    count = 0;
+    foreach(weapon in self getWeaponsListPrimaries())
+        count += self upgradeWeapon(weapon);
+
+    self wprint(count + " upgraded");
+}
+
+setCamo(camo)
+{
+    weapon = self getCurrentWeapon();
+    if(!isInArray(self getWeaponsListPrimaries(), weapon))
+        return;
+
+    clip = self getWeaponAmmoClip(weapon);
+    stock = self getWeaponAmmoStock(weapon);
+    self takeWeapon(weapon);
+    self giveWeapon(weapon, 0, self calcWeaponOptions(int(camo), 0, 0, 0));
+    self setWeaponAmmoClip(weapon, clip);
+    self setWeaponAmmoStock(weapon, stock);
+    self setSpawnWeapon(weapon);
+}
+
+fillAmmo(all)
+{
+    weapons = array(self getCurrentWeapon());
+    if(all)
+        weapons = self getWeaponsList();
+
+    foreach(weapon in weapons)
+        if(weapon != "none")
+        {
+            self giveMaxAmmo(weapon);
+            self setWeaponAmmoClip(weapon, weaponClipSize(weapon));
+        }
+
+    self wprint("ammo full");
+}
+
+dropGun()
+{
+    weapon = self getCurrentWeapon();
+    if(isInArray(self getWeaponsListPrimaries(), weapon))
+        self dropItem(weapon);
+}
+
+takeGun()
+{
+    self takeWeapon(self getCurrentWeapon());
+    primaries = self getWeaponsListPrimaries();
+    if(primaries.size)
+        self switchToWeapon(primaries[0]);
+}
+
+stripWeapons()
+{
+    self takeAllWeapons();
+    self wprint("weapons gone");
+}
+
+// GUN EFFECTS
+
+shotTypes()
+{
+    types = array("nothing");
+    foreach(weapon in strTok("ray_gun_zm raygun_mark2_zm slipgun_zm usrpg_zm m32_zm", " "))
+        if(isDefined(level.zombie_weapons[weapon]))
+            types[types.size] = weapon;
+    return types;
+}
+
+watchShots()
+{
+    self endon("disconnect");
+    self endon("menu_taken");
+
+    for(;;)
+    {
+        self waittill("weapon_fired");
+
+        eye = self getEye();
+        trace = bulletTrace(eye, eye + (anglesToForward(self getPlayerAngles()) * 100000), true, self);
+        spot = trace["position"];
+
+        shot = int(self value("shot", 0));
+        if(shot)
+            magicBullet(shotTypes()[shot], eye, spot, self);
+
+        if(self isOn("explosive"))
+            radiusDamage(spot, 150, 1500, 800, self);
+
+        if(self isOn("knock") && isDefined(trace["entity"]) && isAI(trace["entity"]))
+            self launchZombie(trace["entity"]);
+
+        if(self isOn("teleportgun"))
+            self setOrigin(self lookSpot());
+    }
+}
+
+// the perk does the work, the dvar sets how strong it is
+gunPerk(on, perk, key, dvar, strong, normal)
+{
+    if(on)
+    {
+        self.hoqVal[key + "Had"] = self hasPerk(perk);
+        self setPerk(perk);
+        setDvar(dvar, strong);
+        return;
+    }
+
+    if(!self.hoqVal[key + "Had"])
+        self unsetPerk(perk);
+    setDvar(dvar, normal);
+}
+
+setRapidFire(on, key)
+{
+    self gunPerk(on, "specialty_rof", key, "perk_weapRateMultiplier", 0.2, 0.75);
+}
+
+setFastReload(on, key)
+{
+    self gunPerk(on, "specialty_fastreload", key, "perk_weapReloadMultiplier", 0.05, 0.5);
+}
+
+setNoSpread(on, key)
+{
+    self gunPerk(on, "specialty_bulletaccuracy", key, "perk_weapSpreadMultiplier", 0, 0.65);
+}
+
+setPierce(on)
+{
+    foreach(perk in array("specialty_bulletpenetration", "specialty_armorpiercing"))
+    {
+        if(on)
+            self setPerk(perk);
+        else
+            self unsetPerk(perk);
+    }
+}
+
+// PERKS
 
 perksOnMap()
 {
@@ -1295,6 +1482,59 @@ perksOnMap()
             perks[perks.size] = machine.script_noteworthy;
 
     return perks;
+}
+
+// name, what it does, icon the map already loads (or none)
+perkInfo(perk)
+{
+    switch(perk)
+    {
+        case "specialty_armorvest":
+            return array("juggernog", "take more hits", "specialty_juggernaut_zombies");
+        case "specialty_fastreload":
+            return array("speed cola", "reload faster", "specialty_fastreload_zombies");
+        case "specialty_rof":
+            return array("double tap", "shoot faster, two bullets a shot", "specialty_doubletap_zombies");
+        case "specialty_quickrevive":
+            return array("quick revive", "revive faster, or yourself when solo", "specialty_quickrevive_zombies");
+        case "specialty_longersprint":
+            return array("stamin-up", "run longer", "specialty_marathon_zombies");
+        case "specialty_additionalprimaryweapon":
+            return array("mule kick", "carry a third gun", "specialty_additionalprimaryweapon_zombies");
+        case "specialty_deadshot":
+            return array("deadshot", "aim snaps to the head", "specialty_ads_zombies");
+        case "specialty_scavenger":
+            return array("tombstone", "get your things back after dying", "specialty_tombstone_zombies");
+        case "specialty_flakjacket":
+            return array("phd flopper", "no blast or fall damage", "specialty_divetonuke_zombies");
+        case "specialty_nomotionsensor":
+            return array("vulture aid", "zombies drop points and ammo", "specialty_vulture_zombies");
+        case "specialty_finalstand":
+            return array("whos who", "go get your own body", "specialty_chugabud_zombies");
+        case "specialty_grenadepulldeath":
+            return array("electric cherry", "reloading shocks what is near you", "specialty_electric_cherry_zombie");
+    }
+    return array(perk, "");
+}
+
+setPerkOn(on, perk)
+{
+    if(on)
+        self maps\mp\zombies\_zm_perks::give_perk(perk);
+    else
+        self losePerk(perk);
+    wait 0.1;
+    self drawMenu();
+}
+
+losePerk(perk)
+{
+    // the game skips losing a perk while they are being kept
+    kept = self._retain_perks;
+    self._retain_perks = false;
+    self notify(perk + "_stop");
+    wait 0.05;
+    self._retain_perks = kept;
 }
 
 givePerks()
@@ -1310,317 +1550,607 @@ unlockAllPerks()
     self wprint("all perks given");
 }
 
-toggleSpeed()
+removePerks()
 {
-    if(!isDefined(self.speedBoost))
-        self.speedBoost = false;
+    foreach(perk in perksOnMap())
+        if(self hasPerk(perk))
+            self losePerk(perk);
+    self wprint("perks gone");
+}
 
-    self.speedBoost = !self.speedBoost;
+setRetain(on)
+{
+    self._retain_perks = on;
+}
 
-    if(self.speedBoost)
+setPerkLimit(on)
+{
+    if(on)
     {
-        self setMoveSpeedScale(self.menu.sliders.speed);
-        self wprint("speed: ^1" + self.menu.sliders.speed + "x");
+        level.hoqPerkLimit = level.get_player_perk_purchase_limit;
+        level.get_player_perk_purchase_limit = ::noPerkLimit;
     }
     else
-    {
-        self setMoveSpeedScale(1.0);
-        self wprint("speed: normal");
-    }
+        level.get_player_perk_purchase_limit = level.hoqPerkLimit;
 }
 
-toggleJumpHeight()
+noPerkLimit()
 {
-    if(!isDefined(self.jumpBoost))
-        self.jumpBoost = false;
-
-    self.jumpBoost = !self.jumpBoost;
-
-    if(self.jumpBoost)
-    {
-        setDvar("jump_height", self.menu.sliders.jumpHeight);
-        self wprint("jump height: ^1" + self.menu.sliders.jumpHeight);
-    }
-    else
-    {
-        setDvar("jump_height", 39);
-        self wprint("jump height: normal");
-    }
+    return 99;
 }
 
-toggleInvisibility()
+// POWERUPS
+
+powerupName(powerup)
 {
-    if(!isDefined(self.invisible))
-        self.invisible = false;
-
-    self.invisible = !self.invisible;
-
-    if(self.invisible)
+    switch(powerup)
     {
-        self hide();
-        self wprint("invisibility: [^2on^7]");
-    }
-    else
-    {
-        self show();
-        self wprint("invisibility: [^1off^7]");
-    }
-}
-
-toggleNoFallDamage()
-{
-    if(!isDefined(self.noFallDamage))
-        self.noFallDamage = false;
-
-    self.noFallDamage = !self.noFallDamage;
-
-    if(self.noFallDamage)
-    {
-        setDvar("bg_fallDamageMaxHeight", 100000);
-        setDvar("bg_fallDamageMinHeight", 99999);
-        self wprint("no fall damage: [^2on^7]");
-    }
-    else
-    {
-        setDvar("bg_fallDamageMinHeight", 128);
-        setDvar("bg_fallDamageMaxHeight", 300);
-        self wprint("no fall damage: [^1off^7]");
-    }
-}
-
-giveRiotShield()
-{
-    foreach(shield in strTok("riotshield_zm alcatraz_shield_zm tomb_shield_zm", " "))
-    {
-        if(!maps\mp\zombies\_zm_equipment::is_equipment_included(shield))
-            continue;
-
-        self maps\mp\zombies\_zm_equipment::equipment_buy(shield);
-        self wprint("riot shield given");
-        return;
+        case "full_ammo":
+            return "max ammo";
+        case "minigun":
+            return "death machine";
+        case "bonus_points_player":
+            return "bonus points";
+        case "bonus_points_team":
+            return "bonus points for all";
     }
 
-    self wprint("not on this map");
+    return spaced(powerup);
 }
 
-suicidePlayer()
+spaced(name)
 {
-    self doDamage(self.health + 100, self.origin);
-    self wprint("you died");
+    words = strTok(name, "_");
+    text = words[0];
+    for(i = 1; i < words.size; i++)
+        text += " " + words[i];
+    return text;
 }
 
-// WEAPON OPTIONS
-
-upgradeWeapon(weapon)
+// only the timed ones have an icon
+powerupIcon(powerup)
 {
-    if(!maps\mp\zombies\_zm_weapons::can_upgrade_weapon(weapon) || maps\mp\zombies\_zm_weapons::is_weapon_upgraded(weapon))
-        return;
-
-    upgraded = maps\mp\zombies\_zm_weapons::get_upgrade_weapon(weapon);
-    self takeWeapon(weapon);
-    self giveWeapon(upgraded);
-    self switchToWeapon(upgraded);
-    self giveMaxAmmo(upgraded);
-}
-
-upgradeCurrent()
-{
-    self upgradeWeapon(self getCurrentWeapon());
-    self wprint("weapon upgraded");
-}
-
-giveAllWeapons()
-{
-    weapons = array("ray_gun_zm", "galil_zm", "hamr_zm", "dsr50_zm", "ballista_zm",
-                   "scar_zm", "mg08_zm", "pdw57_zm", "m1911_zm");
-
-    foreach(weapon in weapons)
+    switch(powerup)
     {
-        if(!isDefined(level.zombie_weapons[weapon]))
-            continue;
-
-        self giveWeapon(weapon);
-        self giveMaxAmmo(weapon);
+        case "insta_kill":
+            return "specialty_instakill_zombies";
+        case "double_points":
+            return "specialty_doublepoints_zombies";
+        case "fire_sale":
+            return "specialty_firesale_zombies";
+        case "bonfire_sale":
+            return "zom_icon_bonfire";
+        case "minigun":
+            return "zom_icon_minigun";
+        case "zombie_blood":
+            return "specialty_zomblood_zombies";
     }
-
-    self wprint("all weapons given");
+    return undefined;
 }
-
-papAllWeapons()
-{
-    foreach(weapon in self getWeaponsListPrimaries())
-        self upgradeWeapon(weapon);
-
-    self wprint("all weapons pap'd");
-}
-
-// POWERUP OPTIONS
 
 spawnPowerup(powerup)
 {
-    if(!isDefined(level.zombie_powerups[powerup]))
-    {
-        self wprint("not on this map");
-        return;
-    }
-
-    spot = self.origin + (anglesToForward(self.angles) * 100);
+    spot = self.origin + (anglesToForward((0, self.angles[1], 0)) * 100);
     level thread maps\mp\zombies\_zm_powerups::specific_powerup_drop(powerup, spot);
-    self wprint("powerup spawned");
 }
 
 spawnAllPowerups()
 {
-    powerups = array("nuke", "insta_kill", "double_points", "carpenter", "full_ammo", "fire_sale");
-    origin = self.origin + (0, 0, 40);
+    forward = anglesToForward((0, self.angles[1], 0));
+    away = 100;
 
-    foreach(i, powerup in powerups)
-    {
-        if(!isDefined(level.zombie_powerups[powerup]))
-            continue;
-
-        forward = anglesToForward(self.angles);
-        spawnPos = origin + (forward * (100 + (i * 50)));
-        level thread maps\mp\zombies\_zm_powerups::specific_powerup_drop(powerup, spawnPos);
-    }
-
-    self wprint("all powerups spawned");
+    foreach(powerup in strTok("nuke insta_kill double_points carpenter full_ammo fire_sale", " "))
+        if(isDefined(level.zombie_powerups[powerup]))
+        {
+            level thread maps\mp\zombies\_zm_powerups::specific_powerup_drop(powerup, self.origin + (forward * away));
+            away += 50;
+        }
 }
 
-// ZOMBIE OPTIONS
+setDrops(on)
+{
+    while(level isOn("drops"))
+    {
+        level.powerup_drop_count = 0;
+        level.zombie_vars["zombie_drop_item"] = 1;
+        wait 0.05;
+    }
+    level.zombie_vars["zombie_drop_item"] = 0;
+}
+
+setDropsStay(on)
+{
+    if(on)
+        level._powerup_timeout_custom_time = ::noTimeout;
+    else
+        level._powerup_timeout_custom_time = undefined;
+}
+
+noTimeout(powerup)
+{
+    return 0;
+}
+
+setPointScale(value)
+{
+    level.zombie_vars[self.team]["zombie_point_scalar"] = int(value);
+}
+
+// ZOMBIES
+
+zombies()
+{
+    return getAIArray(level.zombie_team);
+}
 
 killAllZombies()
 {
-    zombies = getAIArray(level.zombie_team);
+    all = zombies();
+    foreach(zombie in all)
+        zombie doDamage(zombie.health + 666, zombie.origin);
 
-    foreach(zombie in zombies)
-    {
-        zombie doDamage(zombie.health + 100, zombie.origin);
-    }
-
-    self wprint("all zombies killed");
+    self wprint(all.size + " killed");
 }
 
-freezeZombies()
+explodeZombies()
 {
-    level.zombiesFrozen = !isDefined(level.zombiesFrozen) || !level.zombiesFrozen;
-    setDvar("g_ai", !level.zombiesFrozen);
-    self wprint("freeze zombies: " + self getToggleText(level.zombiesFrozen));
-}
-
-teleportZombies()
-{
-    zombies = getAIArray(level.zombie_team);
-
-    foreach(zombie in zombies)
+    foreach(zombie in zombies())
     {
-        zombie forceTeleport(self.origin + (0, 0, 20));
+        playFx(level._effect["powerup_grabbed"], zombie.origin);
+        zombie doDamage(zombie.health + 1000, zombie.origin, self, self, "none", "MOD_GRENADE_SPLASH");
     }
-
-    self wprint("zombies teleported to you");
 }
 
 headlessZombies()
 {
-    foreach(zombie in getAIArray(level.zombie_team))
+    foreach(zombie in zombies())
     {
         zombie maps\mp\zombies\_zm_spawner::zombie_head_gib();
         zombie doDamage(zombie.health + 666, zombie.origin, self);
     }
-
-    self wprint("zombies decapitated");
 }
 
-zombieIgnoreMe()
+launchZombie(zombie)
 {
-    if(!isDefined(self.zombieIgnore))
-        self.zombieIgnore = false;
+    zombie doDamage(zombie.health + 666, zombie.origin, self);
+    zombie startRagdoll();
+    zombie launchRagdoll((randomIntRange(-60, 60), randomIntRange(-60, 60), 250));
+}
 
-    self.zombieIgnore = !self.zombieIgnore;
+launchAllZombies()
+{
+    foreach(zombie in zombies())
+        self launchZombie(zombie);
+}
 
-    if(self.zombieIgnore)
+// what the game does when a shot takes the legs
+makeCrawlers()
+{
+    count = 0;
+    foreach(zombie in zombies())
     {
-        self.ignoreme = true;
-        self wprint("zombies ignore: [^2on^7]");
+        if(!isDefined(zombie.has_legs) || !zombie.has_legs || !isDefined(zombie.a))
+            continue;
+
+        zombie.has_legs = false;
+        zombie.a.gib_ref = "no_legs";
+        zombie allowedStances("crouch");
+        zombie setPhysParams(15, 0, 24);
+        zombie allowPitchAngle(1);
+        zombie setPitchOrient();
+        zombie thread maps\mp\animscripts\zm_run::needsdelayedupdate();
+        if(isDefined(zombie.crawl_anim_override))
+            zombie [[ zombie.crawl_anim_override ]]();
+        zombie thread maps\mp\animscripts\zm_death::do_gib();
+        count++;
     }
-    else
+    self wprint(count + " crawlers");
+}
+
+teleportZombies(crosshair)
+{
+    spot = self.origin + (0, 0, 20);
+    if(crosshair)
+        spot = self lookSpot();
+
+    foreach(zombie in zombies())
+        zombie forceTeleport(spot);
+}
+
+setAura(on)
+{
+    self endon("disconnect");
+
+    while(self isOn("aura"))
     {
-        self.ignoreme = false;
-        self wprint("zombies ignore: [^1off^7]");
+        foreach(zombie in zombies())
+            if(isAlive(zombie) && distance(zombie.origin, self.origin) < 160)
+                zombie doDamage(zombie.health + 666, zombie.origin, self);
+        wait 0.1;
     }
 }
 
-// TELEPORT OPTIONS
+setFrozen(on)
+{
+    setDvar("g_ai", !on);
+}
+
+setHidden(on)
+{
+    while(level isOn("hidden"))
+    {
+        foreach(zombie in zombies())
+            zombie hide();
+        wait 0.25;
+    }
+    foreach(zombie in zombies())
+        zombie show();
+}
+
+zombieSpeedName(speed)
+{
+    return strTok("walk run sprint", " ")[int(speed)];
+}
+
+setZombieSpeed(speed)
+{
+    // new spawns roll their speed from this until the round ends
+    level.zombie_move_speed = 1 + (speed * 35);
+
+    foreach(zombie in zombies())
+        if(isDefined(zombie.zombie_move_speed))
+            zombie set_zombie_run_cycle(zombieSpeedName(speed));
+}
+
+setAiLimit(value)
+{
+    level.zombie_ai_limit = int(value);
+}
+
+setFastSpawn(on)
+{
+    while(level isOn("fastspawn"))
+    {
+        level.zombie_vars["zombie_spawn_delay"] = 0.08;
+        wait 0.5;
+    }
+
+    // 2 seconds, 5% less every round
+    delay = 2;
+    for(i = 1; i < level.round_number; i++)
+        delay *= 0.95;
+    level.zombie_vars["zombie_spawn_delay"] = max(delay, 0.08);
+}
+
+addZombies(count)
+{
+    level.zombie_total += count;
+    self wprint("+" + count + " zombies");
+}
+
+// TELEPORT
+
+lookSpot()
+{
+    eye = self getEye();
+    trace = bulletTrace(eye, eye + (anglesToForward(self getPlayerAngles()) * 100000), false, self);
+
+    // looking at the sky
+    if(trace["fraction"] == 1)
+        return self.origin;
+    return trace["position"] + (0, 0, 12);
+}
+
+// stands next to something solid, on the nearest side players can reach
+goNear(origin)
+{
+    foreach(away in array(75, 110, 150))
+    {
+        for(yaw = 0; yaw < 360; yaw += 30)
+        {
+            spot = origin + (anglesToForward((0, yaw, 0)) * away);
+            ground = playerPhysicsTrace(spot + (0, 0, 40), spot - (0, 0, 100));
+
+            if(distance(ground, spot + (0, 0, 40)) < 5 || abs(ground[2] - origin[2]) > 90)
+                continue;
+            if(!check_point_in_playable_area(ground))
+                continue;
+
+            self setOrigin(ground);
+            self setPlayerAngles((0, yaw + 180, 0));
+            return;
+        }
+    }
+    self wprint("it is out of reach right now");
+}
 
 teleportToSpawn()
 {
     self setOrigin(self.spawnOrigin);
-    self wprint("teleported to spawn");
+}
+
+teleportToCrosshair()
+{
+    self setOrigin(self lookSpot());
 }
 
 teleportToPAP()
 {
     machines = getEntArray("specialty_weapupgrade", "script_noteworthy");
-    if(machines.size == 0)
-    {
+    if(machines.size)
+        self goNear(machines[0].origin);
+    else
         self wprint("no pack-a-punch yet");
+}
+
+teleportToBox()
+{
+    self goNear(level.chests[level.chest_index].origin);
+}
+
+savePosition()
+{
+    slot = int(self value("slot", 1));
+    self.hoqSpot[slot] = self.origin;
+    self.hoqLook[slot] = self getPlayerAngles();
+    self wprint("spot " + slot + " saved");
+}
+
+loadPosition()
+{
+    slot = int(self value("slot", 1));
+    if(!isDefined(self.hoqSpot) || !isDefined(self.hoqSpot[slot]))
+    {
+        self wprint("spot " + slot + " is empty");
         return;
     }
-
-    self setOrigin(machines[0].origin + (anglesToForward(machines[0].angles) * 60));
-    self wprint("teleported to pap");
+    self setOrigin(self.hoqSpot[slot]);
+    self setPlayerAngles(self.hoqLook[slot]);
 }
 
-// STATS OPTIONS
+// AIMBOT
 
-setCustomKills()
+setAimbot(on)
 {
-    self maps\mp\zombies\_zm_stats::add_client_stat("kills", 1000);
-    self wprint("+1000 kills added");
+    self endon("disconnect");
+
+    while(self isOn("aimbot"))
+    {
+        wait 0.05;
+
+        if(self isOn("aimAds") && !self adsButtonPressed())
+            continue;
+
+        spot = self getAimbotTarget();
+        if(!isDefined(spot))
+            continue;
+
+        self setPlayerAngles(vectorToAngles(spot - self getEye()));
+
+        if(self isOn("aimPunch") && self attackButtonPressed())
+            radiusDamage(spot, 24, 400, 400, self);
+    }
 }
 
-setCustomHeadshots()
+getAimbotTarget()
 {
-    self maps\mp\zombies\_zm_stats::add_client_stat("headshots", 500);
-    self wprint("+500 headshots added");
+    best = undefined;
+    bestDist = self value("aimRange", 1500);
+
+    foreach(zombie in zombies())
+    {
+        dist = distance(self.origin, zombie.origin);
+        if(!isAlive(zombie) || dist > bestDist)
+            continue;
+
+        spot = zombie.origin + (0, 0, 40);
+        if(self isOn("aimHead"))
+            spot = zombie getTagOrigin("j_head");
+        if(!isDefined(spot))
+            continue;
+
+        if(self isOn("aimVisible") && !bulletTracePassed(self getEye(), spot, false, self))
+            continue;
+
+        best = spot;
+        bestDist = dist;
+    }
+
+    return best;
 }
 
-setCustomDowns()
+// FUN
+
+setJetpack(on)
+{
+    self endon("disconnect");
+
+    while(self isOn("jetpack"))
+    {
+        if(self jumpButtonPressed() && !self isOnGround())
+        {
+            velocity = self getVelocity();
+            self setVelocity((velocity[0], velocity[1], min(velocity[2] + 90, 350)));
+        }
+        wait 0.05;
+    }
+}
+
+setRain(on)
+{
+    self endon("disconnect");
+
+    while(self isOn("rain"))
+    {
+        spot = self.origin + (randomIntRange(-500, 500), randomIntRange(-500, 500), 0);
+        magicBullet("usrpg_zm", spot + (0, 0, 1200), spot, self);
+        wait 0.3;
+    }
+}
+
+cloneMe()
+{
+    self clonePlayer(1);
+}
+
+shakeScreen()
+{
+    earthquake(0.7, 3, self.origin, 2000);
+}
+
+throwMe()
+{
+    self setOrigin(self.origin + (0, 0, 10));
+    self setVelocity((0, 0, 1200));
+}
+
+// SCREEN
+
+// script can set the host's cheat protected settings, but not a guest's
+setScreenDvar(value, dvar)
+{
+    if(self.menu.host)
+        setDvar(dvar, value);
+    else
+        self setClientDvar(dvar, value);
+}
+
+setThirdPerson(on)
+{
+    self setClientThirdPerson(on);
+}
+
+setHideGun(on)
+{
+    self setScreenDvar(!on, "cg_drawGun");
+}
+
+setNoFog(on)
+{
+    self setScreenDvar(!on, "r_fog");
+}
+
+setBlackWhite(on)
+{
+    self useServerVisionSet(on);
+    if(on)
+        self setVisionSetForPlayer("cheat_bw", 0.3);
+}
+
+setBlurry(value)
+{
+    self setBlur(value, 0.1);
+}
+
+// STATS
+
+addStat(stat)
+{
+    part = strTok(stat, " ");
+    self maps\mp\zombies\_zm_stats::add_client_stat(part[0], int(part[1]));
+    self wprint("+" + part[1] + " " + part[0]);
+}
+
+resetDowns()
 {
     self maps\mp\zombies\_zm_stats::set_client_stat("downs", 0);
     self wprint("downs reset");
 }
 
-setCustomRevives()
+setAllStats(amount)
 {
-    self maps\mp\zombies\_zm_stats::add_client_stat("revives", 100);
-    self wprint("+100 revives added");
+    foreach(stat in array("kills", "headshots", "revives"))
+        self maps\mp\zombies\_zm_stats::set_global_stat(stat, amount);
+    if(!amount)
+        self maps\mp\zombies\_zm_stats::set_global_stat("downs", 0);
+
+    self wprint("stats set to " + amount);
 }
 
-maxAllStats()
+// MAP
+
+powerOn()
 {
-    self maps\mp\zombies\_zm_stats::set_global_stat("kills", 999999);
-    self maps\mp\zombies\_zm_stats::set_global_stat("headshots", 999999);
-    self maps\mp\zombies\_zm_stats::set_global_stat("revives", 999999);
-    self wprint("all stats maxed");
+    if(flag("power_on"))
+    {
+        self wprint("power is already on");
+        return;
+    }
+    maps\mp\zombies\_zm_game_module::turn_power_on_and_open_doors();
+    self wprint("power is on");
 }
 
-resetAllStats()
+// how the game's own developer menu opens them
+openDoors()
 {
-    self maps\mp\zombies\_zm_stats::set_global_stat("kills", 0);
-    self maps\mp\zombies\_zm_stats::set_global_stat("headshots", 0);
-    self maps\mp\zombies\_zm_stats::set_global_stat("revives", 0);
-    self maps\mp\zombies\_zm_stats::set_global_stat("downs", 0);
-    self wprint("all stats reset");
+    setDvar("zombie_unlock_all", 1);
+
+    foreach(kind in array("zombie_door", "zombie_airlock_buy", "zombie_debris"))
+        foreach(door in getEntArray(kind, "targetname"))
+        {
+            door notify("trigger", self);
+            wait 0.05;
+        }
+
+    wait 1;
+    setDvar("zombie_unlock_all", 0);
+    self wprint("doors open");
 }
 
-// ROUND OPTIONS
+buildAll()
+{
+    if(!isDefined(level.buildable_stubs) || !level.buildable_stubs.size)
+    {
+        self wprint("no workbenches on this map");
+        return;
+    }
+
+    foreach(stub in level.buildable_stubs)
+        if(stub.persistent != 3 && !(isDefined(stub.ignore_open_sesame) && stub.ignore_open_sesame))
+            stub maps\mp\zombies\_zm_buildables::buildablestub_finish_build(self);
+
+    self wprint("everything is built");
+}
+
+setFreeBox(on)
+{
+    foreach(chest in level.chests)
+    {
+        if(on)
+        {
+            chest.hoqCost = chest.zombie_cost;
+            chest.zombie_cost = 0;
+        }
+        else
+            chest.zombie_cost = chest.hoqCost;
+    }
+}
+
+setStayBox(on)
+{
+    setDvar("magic_chest_movable", !on);
+}
+
+moveBox()
+{
+    level.chest_accessed = 100;
+    self wprint("the next spin moves it");
+}
+
+// WORLD
+
+setGameSpeed(value)
+{
+    setDvar("timescale", value / 100);
+}
+
+// ROUNDS
 
 // how the game's own developer menu changes round
 setRound(round)
 {
     round = int(clamp(round, 1, 255));
-    self wprint("going to round ^1" + round);
+    self wprint("going to round " + round);
 
     level.zombie_total = 0;
     maps\mp\zombies\_zm::ai_calculate_health(round);
@@ -1628,7 +2158,7 @@ setRound(round)
     level notify("kill_round");
     wait 1;
 
-    foreach(zombie in getAIArray(level.zombie_team))
+    foreach(zombie in zombies())
         zombie doDamage(zombie.health + 666, zombie.origin);
 }
 
@@ -1642,525 +2172,104 @@ previousRound()
     self setRound(level.round_number - 1);
 }
 
-pauseRound()
+endRound()
 {
-    level.roundPaused = flag("spawn_zombies");
+    level.zombie_total = 0;
+    self killAllZombies();
+}
 
-    if(level.roundPaused)
+setPaused(on)
+{
+    if(on)
         flag_clear("spawn_zombies");
     else
         flag_set("spawn_zombies");
-
-    self wprint("pause round: " + self getToggleText(level.roundPaused));
 }
 
-// VISUAL OPTIONS
-
-toggleThirdPerson()
+setNoBreak(on)
 {
-    if(!isDefined(self.thirdPerson))
-        self.thirdPerson = false;
-
-    self.thirdPerson = !self.thirdPerson;
-
-    if(self.thirdPerson)
-    {
-        self setClientDvar("cg_thirdPerson", "1");
-        self wprint("third person: [^2on^7]");
-    }
-    else
-    {
-        self setClientDvar("cg_thirdPerson", "0");
-        self wprint("third person: [^1off^7]");
-    }
+    level.zombie_vars["zombie_between_round_time"] = 10 * !on;
 }
 
-// ONLINE PLAYER OPTIONS
-
-teleportToPlayer()
+restartMatch()
 {
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self setOrigin(self.menu.selectedPlayer.origin);
-        self wprint("teleported to " + self toLowerString(self.menu.selectedPlayer.name));
-    }
+    map_restart(false);
 }
 
-teleportPlayerToMe()
+endMatch()
 {
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer setOrigin(self.origin);
-        self wprint("teleported " + self toLowerString(self.menu.selectedPlayer.name) + " to you");
-        self.menu.selectedPlayer wprint("you were teleported");
-    }
+    level notify("end_game");
 }
 
-givePlayerGod()
+// PLAYERS
+
+// the player this page is about, or the whole lobby
+doToPlayers(action)
 {
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer enableInvulnerability();
-        self wprint("gave god mode to " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("god mode: [^2on^7]");
-    }
+    targets = level.players;
+    if(isDefined(self.menu.arg))
+        targets = array(self.menu.arg);
+
+    foreach(player in targets)
+        self thread doToPlayer(player, action);
+
+    self wprint("done");
 }
 
-takePlayerGod()
+doToPlayer(player, action)
 {
-    if(isDefined(self.menu.selectedPlayer))
+    switch(action)
     {
-        self.menu.selectedPlayer disableInvulnerability();
-        self wprint("removed god mode from " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("god mode: [^1off^7]");
-    }
-}
-
-givePlayerPoints()
-{
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer maps\mp\zombies\_zm_score::add_to_player_score(10000);
-        self wprint("gave 10000 points to " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("+10000 points");
-    }
-}
-
-killPlayer()
-{
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer doDamage(self.menu.selectedPlayer.health + 100, self.menu.selectedPlayer.origin);
-        self wprint("killed " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("you were killed");
-    }
-}
-
-freezePlayer()
-{
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        if(!isDefined(self.menu.selectedPlayer.frozen) || !self.menu.selectedPlayer.frozen)
-        {
-            self.menu.selectedPlayer freezeControls(true);
-            self.menu.selectedPlayer.frozen = true;
-            self wprint("froze " + self toLowerString(self.menu.selectedPlayer.name));
-            self.menu.selectedPlayer wprint("you are [^2frozen^7]");
-        }
-        else
-        {
-            self.menu.selectedPlayer freezeControls(false);
-            self.menu.selectedPlayer.frozen = false;
-            self wprint("unfroze " + self toLowerString(self.menu.selectedPlayer.name));
-            self.menu.selectedPlayer wprint("you are [^1unfrozen^7]");
-        }
+        case "god":
+            player enableInvulnerability();
+            break;
+        case "ungod":
+            player disableInvulnerability();
+            break;
+        case "points":
+            player maps\mp\zombies\_zm_score::add_to_player_score(10000);
+            break;
+        case "perks":
+            player givePerks();
+            break;
+        case "weapons":
+            player giveAllWeapons();
+            break;
+        case "strip":
+            player stripWeapons();
+            break;
+        case "revive":
+            if(player maps\mp\zombies\_zm_laststand::player_is_in_laststand())
+                player maps\mp\zombies\_zm_laststand::auto_revive(self);
+            break;
+        case "bring":
+            player setOrigin(self.origin);
+            break;
+        case "home":
+            if(isDefined(self.spawnOrigin))
+                player setOrigin(self.spawnOrigin);
+            break;
+        case "freeze":
+            player.hoqFrozen = !isDefined(player.hoqFrozen) || !player.hoqFrozen;
+            player freezeControls(player.hoqFrozen);
+            break;
+        case "blind":
+            player shellShock("concussion_grenade_mp", 10);
+            break;
+        case "throw":
+            player throwMe();
+            break;
+        case "kill":
+            player disableInvulnerability();
+            player doDamage(player.health + 100, player.origin);
+            break;
+        case "kick":
+            kick(player getEntityNumber());
+            break;
     }
 }
 
-blindPlayer()
+goToPlayer()
 {
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer shellShock("concussion_grenade_mp", 10);
-        self wprint("blinded " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("you are blinded");
-    }
-}
-
-launchPlayer()
-{
-    if(isDefined(self.menu.selectedPlayer))
-    {
-        self.menu.selectedPlayer setOrigin(self.menu.selectedPlayer.origin + (0, 0, 500));
-        self wprint("launched " + self toLowerString(self.menu.selectedPlayer.name));
-        self.menu.selectedPlayer wprint("you were launched");
-    }
-}
-
-givePlayerAllPerks()
-{
-    if(!isDefined(self.menu.selectedPlayer))
-        return;
-
-    self.menu.selectedPlayer givePerks();
-
-    self wprint("gave all perks to " + self toLowerString(self.menu.selectedPlayer.name));
-    self.menu.selectedPlayer wprint("all perks given");
-}
-
-givePlayerAllWeapons()
-{
-    if(!isDefined(self.menu.selectedPlayer))
-        return;
-
-    weapons = array("ray_gun_zm", "raygun_mark2_zm", "galil_zm", "hamr_zm", "an94_zm", "dsr50_zm");
-
-    foreach(weapon in weapons)
-    {
-        if(!isDefined(level.zombie_weapons[weapon]))
-            continue;
-
-        self.menu.selectedPlayer giveWeapon(weapon);
-        self.menu.selectedPlayer giveMaxAmmo(weapon);
-    }
-
-    self wprint("gave weapons to " + self toLowerString(self.menu.selectedPlayer.name));
-    self.menu.selectedPlayer wprint("weapons given");
-}
-
-// EXTRA PLAYER
-
-megaPoints()
-{
-    self maps\mp\zombies\_zm_score::add_to_player_score(1000000);
-    self wprint("+1,000,000 points");
-}
-
-refillHealth()
-{
-    if(isDefined(self.maxHealth) && self.maxHealth > 100)
-        self.health = self.maxHealth;
-    else
-        self.health = 100;
-
-    self wprint("health refilled");
-}
-
-// PERKS
-
-givePerkNamed(perk, name)
-{
-    if(!isInArray(perksOnMap(), perk))
-    {
-        self wprint("not on this map");
-        return;
-    }
-
-    if(!self hasPerk(perk))
-        self maps\mp\zombies\_zm_perks::give_perk(perk);
-
-    self wprint(name + " given");
-}
-
-// EXTRA WEAPONS
-
-giveZmWeapon(weapon)
-{
-    if(!isDefined(level.zombie_weapons[weapon]))
-    {
-        self wprint("not on this map");
-        return;
-    }
-
-    self giveWeapon(weapon);
-    self switchToWeapon(weapon);
-    self giveMaxAmmo(weapon);
-    self wprint("weapon given");
-}
-
-maxAmmoCurrent()
-{
-    weapon = self getCurrentWeapon();
-    if(weapon != "none")
-    {
-        self giveMaxAmmo(weapon);
-        self setWeaponAmmoClip(weapon, weaponClipSize(weapon));
-        self wprint("max ammo");
-    }
-}
-
-takeAllWeapons()
-{
-    weapons = self getWeaponsList();
-    foreach(weapon in weapons)
-        self takeWeapon(weapon);
-
-    self wprint("weapons cleared");
-}
-
-// EXTRA ZOMBIE
-
-zombieSpeedName(speed)
-{
-    return strTok("walk run sprint", " ")[speed];
-}
-
-setZombieSpeed(step)
-{
-    speed = int(clamp(self.menu.sliders.zombieSpeed + step, 0, 2));
-    self.menu.sliders.zombieSpeed = speed;
-
-    // new spawns roll their speed from this until the round ends
-    level.zombie_move_speed = 1 + (speed * 35);
-
-    foreach(zombie in getAIArray(level.zombie_team))
-        if(isDefined(zombie.zombie_move_speed))
-            zombie set_zombie_run_cycle(zombieSpeedName(speed));
-}
-
-explodeZombies()
-{
-    zombies = getAIArray(level.zombie_team);
-    foreach(zombie in zombies)
-        zombie doDamage(zombie.health + 1000, zombie.origin, self, self, "none", "MOD_GRENADE_SPLASH");
-
-    self wprint("zombies exploded");
-}
-
-launchAllZombies()
-{
-    zombies = getAIArray(level.zombie_team);
-
-    foreach(zombie in zombies)
-    {
-        zombie doDamage(zombie.health + 666, zombie.origin, self);
-        zombie startRagdoll();
-        zombie launchRagdoll((randomIntRange(-60, 60), randomIntRange(-60, 60), 250));
-    }
-
-    self wprint("launched " + zombies.size + " zombies");
-}
-
-// TELEPORT / TROLL
-
-teleportToCrosshair()
-{
-    eye = self getEye();
-    forward = anglesToForward(self getPlayerAngles());
-    end = eye + (forward * 100000);
-    trace = bulletTrace(eye, end, false, self);
-    self setOrigin(trace["position"] + (0, 0, 12));
-    self wprint("teleported to crosshair");
-}
-
-savePosition()
-{
-    self.savedPosition = self.origin;
-    self.savedAngles = self.angles;
-    self wprint("position saved");
-}
-
-loadPosition()
-{
-    if(isDefined(self.savedPosition))
-    {
-        self setOrigin(self.savedPosition);
-        self setPlayerAngles(self.savedAngles);
-        self wprint("teleported to saved position");
-    }
-    else
-        self wprint("no position saved");
-}
-
-toggleExplosiveBullets()
-{
-    if(!isDefined(self.explosiveBullets))
-        self.explosiveBullets = false;
-
-    self.explosiveBullets = !self.explosiveBullets;
-
-    if(self.explosiveBullets)
-    {
-        self thread doExplosiveBullets();
-        self wprint("explosive bullets: [^2on^7]");
-    }
-    else
-    {
-        self notify("stop_explosive_bullets");
-        self wprint("explosive bullets: [^1off^7]");
-    }
-}
-
-doExplosiveBullets()
-{
-    self endon("disconnect");
-    self endon("stop_explosive_bullets");
-
-    for(;;)
-    {
-        self waittill("weapon_fired");
-
-        eye = self getEye();
-        forward = anglesToForward(self getPlayerAngles());
-        end = eye + (forward * 100000);
-        trace = bulletTrace(eye, end, false, self);
-        RadiusDamage(trace["position"], 150, 1500, 800, self);
-    }
-}
-
-toggleTeleportGun()
-{
-    if(!isDefined(self.teleportGun))
-        self.teleportGun = false;
-
-    self.teleportGun = !self.teleportGun;
-
-    if(self.teleportGun)
-    {
-        self thread doTeleportGun();
-        self wprint("teleport gun: [^2on^7]");
-    }
-    else
-    {
-        self notify("stop_teleport_gun");
-        self wprint("teleport gun: [^1off^7]");
-    }
-}
-
-doTeleportGun()
-{
-    self endon("disconnect");
-    self endon("stop_teleport_gun");
-
-    for(;;)
-    {
-        self waittill("weapon_fired");
-
-        eye = self getEye();
-        forward = anglesToForward(self getPlayerAngles());
-        end = eye + (forward * 100000);
-        trace = bulletTrace(eye, end, false, self);
-        self setOrigin(trace["position"] + (0, 0, 12));
-    }
-}
-
-// AIMBOT
-
-toggleAimbot()
-{
-    if(!isDefined(self.aimbot))
-        self.aimbot = false;
-
-    self.aimbot = !self.aimbot;
-
-    if(self.aimbot)
-    {
-        self thread doAimbot();
-        self wprint("aimbot: [^2on^7]");
-    }
-    else
-    {
-        self notify("stop_aimbot");
-        self wprint("aimbot: [^1off^7]");
-    }
-}
-
-toggleAimHead()
-{
-    if(!isDefined(self.aimHead))
-        self.aimHead = false;
-
-    self.aimHead = !self.aimHead;
-
-    if(self.aimHead)
-        self wprint("lock to head: [^2on^7]");
-    else
-        self wprint("lock to torso");
-}
-
-toggleAimVisible()
-{
-    if(!isDefined(self.aimVisible))
-        self.aimVisible = false;
-
-    self.aimVisible = !self.aimVisible;
-
-    if(self.aimVisible)
-        self wprint("visible only: [^2on^7]");
-    else
-        self wprint("visible only: [^1off^7] ^7(locks through walls)");
-}
-
-toggleAimPunch()
-{
-    if(!isDefined(self.aimPunch))
-        self.aimPunch = false;
-
-    self.aimPunch = !self.aimPunch;
-
-    if(self.aimPunch)
-        self wprint("auto wallbang: [^2on^7]");
-    else
-        self wprint("auto wallbang: [^1off^7]");
-}
-
-// Picks the closest zombie inside the range slider, optionally requiring line
-// of sight, and snaps the view onto it.
-doAimbot()
-{
-    self endon("disconnect");
-    self endon("stop_aimbot");
-
-    for(;;)
-    {
-        spot = self getAimbotTarget();
-
-        if(isDefined(spot))
-        {
-            self setPlayerAngles(vectorToAngles(spot - self getEye()));
-
-            // wallbang: damage whatever we're locked onto even without a clear shot
-            if(isDefined(self.aimPunch) && self.aimPunch && self attackButtonPressed())
-                RadiusDamage(spot, 24, 400, 400, self);
-        }
-
-        wait 0.05;
-    }
-}
-
-getAimbotTarget()
-{
-    zombies = getAIArray(level.zombie_team);
-    best = undefined;
-    bestDist = self.menu.sliders.aimRange;
-
-    foreach(zombie in zombies)
-    {
-        if(!isDefined(zombie) || !isAlive(zombie))
-            continue;
-
-        dist = distance(self.origin, zombie.origin);
-        if(dist > bestDist)
-            continue;
-
-        if(isDefined(self.aimHead) && self.aimHead)
-            spot = zombie getTagOrigin("j_head");
-        else
-            spot = zombie.origin + (0, 0, 40);
-
-        if(!isDefined(spot))
-            continue;
-
-        if(isDefined(self.aimVisible) && self.aimVisible)
-        {
-            if(!bulletTracePassed(self getEye(), spot, false, self))
-                continue;
-        }
-
-        best = spot;
-        bestDist = dist;   // keep narrowing so we end up with the nearest
-    }
-
-    return best;
-}
-
-// EXTRA VISUAL
-
-toggleFullbright()
-{
-    if(!isDefined(self.fullbright))
-        self.fullbright = false;
-
-    self.fullbright = !self.fullbright;
-
-    if(self.fullbright)
-    {
-        self setClientDvar("r_fullbright", "1");
-        self wprint("fullbright: [^2on^7]");
-    }
-    else
-    {
-        self setClientDvar("r_fullbright", "0");
-        self wprint("fullbright: [^1off^7]");
-    }
+    self setOrigin(self.menu.arg.origin);
 }

@@ -11,7 +11,7 @@ dpad up + knife    open / close
 dpad up / down     move        (or RMB / LMB)
 X                  select
 knife              back
-dpad left / right  sliders
+dpad left / right  sliders (X resets)
 ```
 
 ## Install
@@ -31,13 +31,13 @@ Run one or the other, not both.
 
 ## Tabs
 
-player · weapon · perk · powerup · zombie · teleport · troll · aimbot · stats · round · visual · online players
+player · weapons · gun effects · perks · powerups · zombies · teleport · aimbot · fun · screen · stats · map · world · rounds · players
 
 ## Notes
 
-- Only the match host gets the menu.
-- Weapons, perks and powerups the map does not have say "not on this map".
-- `fullbright` needs cheats enabled.
+- The host gets the menu. To give it to a friend: players > their name > share the menu.
+- They get everything except map, world, rounds and players.
+- Guns, perks and powerups are read from the map, so you only see what it has.
 - Launching zombies kills them — living ones are stuck to the nav mesh.
 
 ## Logo (optional)
@@ -48,7 +48,6 @@ Off by default. T6 can't add new textures, so a custom image has to replace an e
 
 ## Editing
 
-HUD elements cap at 32 (~29 usable). Past that, elements silently don't render. Currently at 28.
+Every option is one line in `menuRows()`: name, description, what it runs.
 
-- Options are free — the list scrolls, only 8 rows exist at a time.
-- Use the `gradient` / `gradient_fadein` materials, not stacked bars.
+Text and boxes on screen cap at 31 archived + 31 not. Past that, they silently don't render. The menu uses 45, split between the two.
